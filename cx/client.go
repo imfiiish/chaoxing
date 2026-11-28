@@ -477,6 +477,11 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 	}, nil
 }
 
+// taskBarWidthPx is the pixel width of the task-point progress bar on the
+// Chaoxing "learning progress" page. The progress detail API returns each
+// bar's width in pixels (capped at this value), not a percentage.
+const taskBarWidthPx = 565.0
+
 type VideoTask struct {
 	Name          string  `json:"name"`
 	Type          string  `json:"type"`
@@ -487,7 +492,7 @@ type VideoTask struct {
 	CompleteTime  string  `json:"completeTime"`
 	WatchTime     int64   `json:"watchTime"`     // milliseconds
 	WatchTimeText string  `json:"watchTimeText"` // e.g. "1.0分钟"
-	Progress      float64 `json:"progress"`      // covered percentage
+	Progress      float64 `json:"progress"`      // covered percentage (0-100)
 	ChapterID     int64   `json:"chapterId"`
 	JobID         string  `json:"jobId"`
 }
@@ -591,7 +596,23 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 				if len(t.List) > 0 {
 					item.WatchTime = t.List[0].WatchTime
 					item.WatchTimeText = t.List[0].WatchTimeStr
-					item.Progress = t.List[0].Width
+					// The API's "width" is the pixel width of the progress bar
+					// (capped at 565px), not a percentage. Convert it so callers
+					// always see 0-100 instead of e.g. 440.9 (meaning 78%).
+					item.Progress = t.List[0].Width / taskBarWidthPx * 100
+					if item.Progress < 0 {
+						item.Progress = 0
+					} else if item.Progress > 100 {
+						item.Progress = 100
+					}
+				}
+				if item.Finished {
+					item.Progress = 100
+				} else if item.Progress >= 100 {
+					// Never claim 100% coverage on an unfinished task point.
+					// The server only flips status0 to 1 after it confirms the
+					// real watch time, which can lag behind the bar.
+					item.Progress = 99.9
 				}
 				row.Tasks = append(row.Tasks, item)
 			}

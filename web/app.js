@@ -315,6 +315,24 @@ function renderJobs() {
     ? `${running} 个任务进行中${queued ? `，${queued} 个排队` : ""}`
     : queued ? `${queued} 个任务排队中` : "空闲";
 
+  // pollJobs re-renders this list every 1.5s; remember each panel's scroll
+  // position so the periodic refresh does not yank it around.
+  const scrollState = {};
+  document.querySelectorAll(".job").forEach((el) => {
+    const id = el.dataset.jobId;
+    if (!id) return;
+    const videos = el.querySelector(".job-videos");
+    const logs = el.querySelector(".job-logs");
+    scrollState[id] = {
+      videos: videos ? videos.scrollTop : 0,
+      logs: logs ? logs.scrollTop : 0,
+      hasLogs: !!logs,
+      logsAtBottom: logs
+        ? logs.scrollHeight - logs.scrollTop - logs.clientHeight <= 4
+        : true,
+    };
+  });
+
   $("#jobList").innerHTML = state.jobs.map((j) => {
     const badge = j.running
       ? '<span class="badge running">进行中</span>'
@@ -328,18 +346,24 @@ function renderJobs() {
       ? `<button class="tiny danger" data-stop="${esc(j.id)}">停止</button>`
       : "";
     const videos = (j.videos || []).map((v) => {
-      const pct = v.duration ? Math.min(100, Math.round((v.playingTime / v.duration) * 100)) : 0;
+      // Show timeline coverage, not the resume point: watchTime accumulates
+      // across sessions, so a video can already be 78% covered while this
+      // job resumes playback at 51%. Show both when they differ.
+      const watched = Math.max(Number(v.playingTime) || 0, (Number(v.watchTime) || 0) / 1000);
+      const pct = v.duration ? Math.min(100, Math.round((watched / v.duration) * 100)) : 0;
+      const posPct = v.duration ? Math.min(100, Math.round((Number(v.playingTime) || 0) / v.duration * 100)) : 0;
+      const progText = posPct === pct ? `覆盖 ${pct}%` : `播放 ${posPct}% · 覆盖 ${pct}%`;
       const cls = v.status === "done" ? "done" : v.status === "failed" ? "failed" : v.status === "skipped" ? "skipped" : v.status === "running" ? "running" : "pending";
       return `<div class="job-video">
         <div class="t" title="${esc(v.name)}">${esc(v.name)}</div>
         <div class="s"><span class="badge ${cls}">${esc(STATUS_TEXT[v.status] || v.status)}</span>
-          ${v.status === "running" ? `<div class="muted" style="font-size:11px">${pct}%</div>` : ""}
+          ${v.status === "running" ? `<div class="muted" style="font-size:11px">${progText}</div>` : ""}
         </div>
       </div>`;
     }).join("");
     const logs = (j.logs || []).slice(-120).map((l) =>
       `<div><span class="t">${esc(l.at)}</span>${esc(l.text)}</div>`).join("");
-    return `<div class="job">
+    return `<div class="job" data-job-id="${esc(j.id)}">
       <div class="job-head">
         <div><div class="title">${esc(j.title)}</div><div class="meta">${meta}</div></div>
         <div class="row">${badge} ${stop}</div>
@@ -358,7 +382,19 @@ function renderJobs() {
       pollJobs(true);
     };
   });
-  document.querySelectorAll(".job-logs").forEach((el) => { el.scrollTop = el.scrollHeight; });
+  // Restore scroll positions. The log panel only follows new lines when the
+  // user was already at the bottom, otherwise their scroll position is kept.
+  document.querySelectorAll(".job").forEach((el) => {
+    const st = scrollState[el.dataset.jobId];
+    const videos = el.querySelector(".job-videos");
+    const logs = el.querySelector(".job-logs");
+    if (!st) return;
+    if (videos) videos.scrollTop = st.videos;
+    if (logs) {
+      const follow = !st.hasLogs || st.logsAtBottom;
+      logs.scrollTop = follow ? logs.scrollHeight : st.logs;
+    }
+  });
 }
 
 // --------------------------------------------------------------- events
