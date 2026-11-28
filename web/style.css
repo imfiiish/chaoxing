@@ -267,3 +267,68 @@ footer {
   .job-body { grid-template-columns: 1fr; }
   .job-videos { border-right: 0; border-bottom: 1px solid var(--line); }
 }
+
+/* ---------------------------------------------------------- multi-account */
+
+.overview { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.overview .ov { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.overview .ov b { color: var(--text); font-size: 18px; margin-right: 4px; }
+
+.add-account { margin-bottom: 16px; padding: 16px 18px; }
+.add-form { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.add-form label { flex: 1 1 200px; }
+.add-form button { height: 42px; }
+.add-account .msg { margin-top: 8px; min-height: 0; }
+.msg.small { font-size: 12px; }
+
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.account-card {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 14px;
+  background: linear-gradient(180deg, var(--panel), #131b34);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: border-color .15s ease, transform .15s ease, box-shadow .15s ease;
+}
+.account-card:hover { border-color: rgba(91, 140, 255, .55); transform: translateY(-1px); }
+.account-card.active {
+  border-color: rgba(91, 140, 255, .8);
+  box-shadow: 0 0 0 3px rgba(91, 140, 255, .12);
+}
+.account-card > img,
+.account-card .ava {
+  width: 46px; height: 46px; border-radius: 50%;
+  object-fit: cover; flex: none;
+  background: var(--panel-2);
+  display: grid; place-items: center;
+  font-weight: 700; color: #dbe6ff;
+}
+.acc-info { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.acc-info .name { font-weight: 650; }
+.acc-info .meta {
+  color: var(--muted); font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.acc-info .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+.acc-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  flex: none;
+}
+.acc-actions button { white-space: nowrap; }
+.acct-chip {
+  display: inline-block; padding: 1px 7px; border-radius: 999px;
+  background: rgba(91, 140, 255, .14);
+  border: 1px solid rgba(91, 140, 255, .3);
+  color: #cfe0ff; font-size: 11px;
+}
+
+@media (max-width: 560px) {
+  .account-card { flex-wrap: wrap; }
+}

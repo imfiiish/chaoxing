@@ -26,9 +26,10 @@ type VideoJob struct {
 }
 
 type Job struct {
-	ID      string    `json:"id"`
-	Title   string    `json:"title"`
-	Created time.Time `json:"created"`
+	ID        string    `json:"id"`
+	AccountID string    `json:"accountId"`
+	Title     string    `json:"title"`
+	Created   time.Time `json:"created"`
 
 	CourseID int64 `json:"courseId"`
 	ClazzID  int64 `json:"clazzId"`
@@ -49,16 +50,17 @@ type LogLine struct {
 }
 
 type JobSnapshot struct {
-	ID      string     `json:"id"`
-	Title   string     `json:"title"`
-	Created time.Time  `json:"created"`
-	Running bool       `json:"running"`
-	Queued  bool       `json:"queued"`
-	Error   string     `json:"error,omitempty"`
-	Videos  []VideoJob `json:"videos"`
-	Logs    []LogLine  `json:"logs"`
-	Done    int        `json:"done"`
-	Total   int        `json:"total"`
+	ID        string     `json:"id"`
+	AccountID string     `json:"accountId"`
+	Title     string     `json:"title"`
+	Created   time.Time  `json:"created"`
+	Running   bool       `json:"running"`
+	Queued    bool       `json:"queued"`
+	Error     string     `json:"error,omitempty"`
+	Videos    []VideoJob `json:"videos"`
+	Logs      []LogLine  `json:"logs"`
+	Done      int        `json:"done"`
+	Total     int        `json:"total"`
 }
 
 func (j *Job) log(format string, args ...any) {
@@ -85,25 +87,30 @@ func (j *Job) snapshot() JobSnapshot {
 	logs := make([]LogLine, len(j.logs))
 	copy(logs, j.logs)
 	return JobSnapshot{
-		ID: j.ID, Title: j.Title, Created: j.Created, Running: j.running,
+		ID: j.ID, AccountID: j.AccountID, Title: j.Title, Created: j.Created, Running: j.running,
 		Queued: j.queued, Error: j.err, Videos: vids, Logs: logs, Done: done, Total: len(vids),
 	}
 }
 
 // Manager owns every running watch job.
-const maxGlobalConcurrency = 8
+const maxAccountConcurrency = 8
 
 type Manager struct {
-	mu    sync.Mutex
-	sem   chan struct{}
-	jobs  map[string]*Job
-	order []string
+	ownerID string
+	mu      sync.Mutex
+	sem     chan struct{}
+	jobs    map[string]*Job
+	order   []string
 }
 
-func NewManager() *Manager {
+// NewManager creates a job manager for one account. Each account gets its own
+// semaphore so multiple accounts can watch videos at the same time without
+// sharing (and starving) a single global concurrency pool.
+func NewManager(ownerID string) *Manager {
 	return &Manager{
-		sem:  make(chan struct{}, maxGlobalConcurrency),
-		jobs: map[string]*Job{},
+		ownerID: ownerID,
+		sem:     make(chan struct{}, maxAccountConcurrency),
+		jobs:    map[string]*Job{},
 	}
 }
 
@@ -126,8 +133,8 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 3
 	}
-	if opts.Concurrency > maxGlobalConcurrency {
-		opts.Concurrency = maxGlobalConcurrency
+	if opts.Concurrency > maxAccountConcurrency {
+		opts.Concurrency = maxAccountConcurrency
 	}
 	tasks, err := c.TaskPoints(course.CourseID, course.ClazzID, course.Cpi)
 	if err != nil {
@@ -177,15 +184,16 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 
 	ctx, cancel := context.WithCancel(context.Background())
 	job := &Job{
-		ID:       fmt.Sprintf("job-%d", time.Now().UnixNano()),
-		Title:    course.CourseName,
-		Created:  time.Now(),
-		CourseID: course.CourseID,
-		ClazzID:  course.ClazzID,
-		Cpi:      course.Cpi,
-		queued:   false,
-		cancel:   cancel,
-		videos:   videos,
+		ID:        fmt.Sprintf("job-%d", time.Now().UnixNano()),
+		AccountID: m.ownerID,
+		Title:     course.CourseName,
+		Created:   time.Now(),
+		CourseID:  course.CourseID,
+		ClazzID:   course.ClazzID,
+		Cpi:       course.Cpi,
+		queued:    false,
+		cancel:    cancel,
+		videos:    videos,
 	}
 	job.log("创建任务：%s，共 %d 个视频，并发 %d", job.Title, len(videos), opts.Concurrency)
 	m.mu.Lock()
@@ -586,17 +594,46 @@ func (m *Manager) List() []JobSnapshot {
 }
 
 func (m *Manager) Active() bool {
+	active, _ := m.Stats()
+	return active > 0
+}
+
+// Stats returns the number of running/queued jobs and the total job count.
+func (m *Manager) Stats() (active, total int) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	jobs := make([]*Job, 0, len(m.jobs))
 	for _, j := range m.jobs {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
+	total = len(jobs)
+	for _, j := range jobs {
 		j.mu.Lock()
 		busy := j.running || j.queued
 		j.mu.Unlock()
 		if busy {
-			return true
+			active++
 		}
 	}
-	return false
+	return active, total
+}
+
+// StopAll cancels every running or queued job of this account.
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	jobs := make([]*Job, 0, len(m.jobs))
+	for _, j := range m.jobs {
+		jobs = append(jobs, j)
+	}
+	m.mu.Unlock()
+	for _, j := range jobs {
+		j.mu.Lock()
+		cancel := j.cancel
+		j.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
 }
 
 func mmss(sec int) string {

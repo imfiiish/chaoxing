@@ -1,10 +1,13 @@
 const $ = (sel) => document.querySelector(sel);
 const state = {
-  status: null,
+  accounts: [],
+  summary: {},
+  accountId: null,
   courses: [],
   course: null,
   chapters: [],
   jobs: [],
+  jobFilter: "",
   pollTimer: null,
   lastRunning: false,
 };
@@ -49,67 +52,221 @@ function img(url) {
   return "/api/img?u=" + encodeURIComponent(url);
 }
 
+const acctPath = (id, suffix = "") =>
+  `/api/accounts/${encodeURIComponent(id)}${suffix}`;
+
+function accountById(id) {
+  return state.accounts.find((a) => a.id === id);
+}
+
+function accountLabel(id) {
+  const a = accountById(id);
+  return a ? (a.name || a.phone) : (id || "未知账号");
+}
+
 // ---------------------------------------------------------------- boot
 
 async function boot() {
+  bindEvents();
   try {
-    state.status = await api("/api/status");
+    await refreshAccounts();
   } catch (e) {
-    state.status = { loggedIn: false, error: e.message };
+    $("#accountGrid").innerHTML = `<div class="msg bad">加载账号失败：${esc(e.message)}</div>`;
   }
-  renderStatus();
-  if (state.status.loggedIn) {
-    await loadCourses();
-    await pollJobs(true);
-  }
+  const first = state.accounts.find((a) => a.loggedIn) || state.accounts[0];
+  if (first) await openAccount(first.id, { scroll: false });
+  await poll();
 }
 
-function renderStatus() {
-  const st = state.status || {};
-  const loginCard = $("#loginCard");
-  const courses = $("#coursesSection");
-  const userBox = $("#userBox");
+// -------------------------------------------------------------- accounts
 
-  if (!st.loggedIn) {
-    loginCard.classList.remove("hidden");
-    courses.classList.add("hidden");
-    $("#detailSection").classList.add("hidden");
-    $("#phone").value = st.phone || "";
-    if (st.error && st.hasCredentials) {
-      $("#loginMsg").textContent = st.error;
-      $("#loginMsg").className = "msg bad";
-    }
-    userBox.innerHTML = "";
+async function refreshAccounts() {
+  const data = await api("/api/accounts");
+  state.accounts = data.items || [];
+  state.summary = data.summary || {};
+  renderOverview();
+  renderAccounts();
+  renderJobFilter();
+}
+
+function renderOverview() {
+  const s = state.summary || {};
+  $("#overview").innerHTML =
+    `<span class="ov"><b>${s.accounts || 0}</b> 账号</span>` +
+    `<span class="ov"><b>${s.loggedIn || 0}</b> 已登录</span>` +
+    `<span class="ov"><b>${s.activeJobs || 0}</b> 运行中</span>`;
+}
+
+function renderAccounts() {
+  const grid = $("#accountGrid");
+  if (!state.accounts.length) {
+    grid.innerHTML = `<div class="muted">还没有账号，先在上方添加一个。</div>`;
     return;
   }
-  loginCard.classList.add("hidden");
-  courses.classList.remove("hidden");
-  const me = st.me || {};
-  userBox.innerHTML =
-    `<img src="${esc(img(me.avatar))}" alt="" onerror="this.style.display='none'"/>` +
-    `<div><b>${esc(me.name || "已登录")}</b><div class="muted" style="font-size:12px">${esc(me.school || "")}</div></div>` +
-    `<button class="ghost small" id="logoutBtn">退出</button>`;
-  const btn = $("#logoutBtn");
-  if (btn) btn.onclick = logout;
+  grid.innerHTML = state.accounts.map((a) => {
+    const active = a.id === state.accountId;
+    const avatar = a.avatar
+      ? `<img src="${esc(img(a.avatar))}" alt="" onerror="this.outerHTML='<div class=&quot;ava&quot;>${esc((a.name || a.phone || "?").slice(0, 1))}</div>'"/>`
+      : `<div class="ava">${esc((a.name || a.phone || "?").slice(0, 1))}</div>`;
+    const status = a.loggedIn
+      ? '<span class="pill good">已登录</span>'
+      : '<span class="pill warn">未登录</span>';
+    const err = a.error ? `<div class="msg bad small">${esc(a.error)}</div>` : "";
+    return `<div class="account-card ${active ? "active" : ""}" data-select="${esc(a.id)}">
+      ${avatar}
+      <div class="acc-info">
+        <div class="name">${esc(a.name || a.phone)}</div>
+        <div class="meta">${esc(a.phone)}${a.school ? " · " + esc(a.school) : ""}</div>
+        <div class="badges">
+          ${status}
+          ${a.activeJobs ? `<span class="pill">${a.activeJobs} 个任务运行中</span>` : ""}
+          ${a.totalJobs ? `<span class="pill">${a.totalJobs} 个历史任务</span>` : ""}
+        </div>
+        ${err}
+      </div>
+      <div class="acc-actions">
+        <button class="tiny primary" data-open="${esc(a.id)}">查看课程</button>
+        <button class="tiny ghost" data-relogin="${esc(a.id)}">重登</button>
+        <button class="tiny ghost" data-logout="${esc(a.id)}" ${a.loggedIn ? "" : "disabled"}>退出</button>
+        <button class="tiny danger" data-delete="${esc(a.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join("");
+
+  grid.querySelectorAll("[data-select]").forEach((el) => {
+    el.onclick = () => openAccount(el.dataset.select);
+  });
+  grid.querySelectorAll("[data-open]").forEach((el) => {
+    el.onclick = (ev) => { ev.stopPropagation(); openAccount(el.dataset.open); };
+  });
+  grid.querySelectorAll("[data-relogin]").forEach((el) => {
+    el.onclick = async (ev) => {
+      ev.stopPropagation();
+      el.disabled = true;
+      try {
+        await api(acctPath(el.dataset.relogin, "/relogin"), { method: "POST" });
+      } catch (e) {
+        alert(accountLabel(el.dataset.relogin) + " 重新登录失败：" + e.message);
+      }
+      await refreshAccounts();
+      if (el.dataset.relogin === state.accountId) await loadCourses();
+    };
+  });
+  grid.querySelectorAll("[data-logout]").forEach((el) => {
+    el.onclick = async (ev) => {
+      ev.stopPropagation();
+      await api(acctPath(el.dataset.logout, "/logout"), { method: "POST" });
+      await refreshAccounts();
+      if (el.dataset.logout === state.accountId) await openAccount(state.accountId);
+    };
+  });
+  grid.querySelectorAll("[data-delete]").forEach((el) => {
+    el.onclick = async (ev) => {
+      ev.stopPropagation();
+      const id = el.dataset.delete;
+      if (!confirm(`删除账号 ${accountLabel(id)}？\n该账号正在运行的任务会被停止。`)) return;
+      await api(acctPath(id), { method: "DELETE" });
+      if (state.accountId === id) {
+        state.accountId = null;
+        state.course = null;
+        state.chapters = [];
+        $("#coursesSection").classList.add("hidden");
+        $("#detailSection").classList.add("hidden");
+      }
+      await refreshAccounts();
+    };
+  });
 }
 
-async function logout() {
-  await api("/api/logout", { method: "POST" });
-  state.status = { loggedIn: false, hasCredentials: false };
+async function addAccount(ev) {
+  ev.preventDefault();
+  const phone = $("#newPhone").value.trim();
+  const password = $("#newPassword").value;
+  const msg = $("#addMsg");
+  if (!phone || !password) {
+    msg.className = "msg bad";
+    msg.textContent = "请输入手机号和密码";
+    return;
+  }
+  const btn = $("#addAccountBtn");
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在登录并添加账号…";
+  try {
+    const data = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify({ phone, password }),
+    });
+    const acc = data.account || {};
+    if (data.ok) {
+      msg.className = "msg good";
+      msg.textContent = `已添加并登录：${acc.name || acc.phone || phone}`;
+      $("#newPassword").value = "";
+      await refreshAccounts();
+      await openAccount(acc.id || phone);
+    } else {
+      msg.className = "msg bad";
+      msg.textContent = `账号已保存，但登录失败：${data.error || "未知错误"}`;
+      await refreshAccounts();
+    }
+  } catch (e) {
+    msg.className = "msg bad";
+    msg.textContent = "添加失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loginAll() {
+  const list = state.accounts.filter((a) => a.phone);
+  if (!list.length) return;
+  const btn = $("#loginAllBtn");
+  btn.disabled = true;
+  btn.textContent = "登录中…";
+  const results = await Promise.allSettled(list.map((a) =>
+    api(acctPath(a.id, "/relogin"), { method: "POST" })));
+  const failed = results
+    .map((r, i) => r.status === "rejected" ? `${accountLabel(list[i].id)}：${r.reason.message}` : "")
+    .filter(Boolean);
+  btn.disabled = false;
+  btn.textContent = "全部重新登录";
+  if (failed.length) alert("部分账号登录失败：\n" + failed.join("\n"));
+  await refreshAccounts();
+  if (state.accountId) await loadCourses();
+}
+
+// --------------------------------------------------------------- courses
+
+async function openAccount(id, opts = {}) {
+  const acct = accountById(id);
+  if (!acct) return;
+  state.accountId = id;
   state.course = null;
   state.chapters = [];
-  renderStatus();
+  $("#coursesSection").classList.remove("hidden");
   $("#detailSection").classList.add("hidden");
+  $("#coursesTitle").textContent = `账号：${acct.name || acct.phone}`;
+  $("#coursesSub").textContent = acct.loggedIn
+    ? `${acct.phone}${acct.school ? " · " + acct.school : ""}`
+    : "该账号未登录，请点击“重登”后再查看课程。";
+  renderAccounts();
+  if (opts.scroll !== false) {
+    $("#coursesSection").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+  if (acct.loggedIn) {
+    await loadCourses();
+  } else {
+    $("#courseGrid").innerHTML = `<div class="msg">账号未登录，请先重新登录。</div>`;
+  }
 }
 
-// -------------------------------------------------------------- courses
-
 async function loadCourses() {
+  if (!state.accountId) return;
   const grid = $("#courseGrid");
   grid.innerHTML = `<div class="muted">正在加载课程…</div>`;
   try {
     const all = $("#showEnded").checked ? "1" : "0";
-    const data = await api("/api/courses?all=" + all);
+    const data = await api(acctPath(state.accountId, `/courses?all=${all}`));
     state.courses = data.items || [];
     renderCourses();
   } catch (e) {
@@ -153,12 +310,15 @@ function renderCourses() {
   });
 }
 
-// -------------------------------------------------------------- detail
+// ---------------------------------------------------------------- detail
 
 async function openCourse(course) {
   state.course = course;
   $("#detailTitle").textContent = course.courseName || course.name || "课程";
-  $("#detailSub").textContent = `${course.name || ""} ${course.teacher ? "· " + course.teacher : ""}`;
+  const acct = accountById(state.accountId);
+  $("#detailSub").textContent =
+    `${acct ? (acct.name || acct.phone) + " · " : ""}` +
+    `${course.name || ""} ${course.teacher ? "· " + course.teacher : ""}`;
   $("#detailSection").classList.remove("hidden");
   $("#watchAll").disabled = course.state !== 0;
   $("#detailSection").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -167,12 +327,13 @@ async function openCourse(course) {
 
 async function refreshDetail() {
   const c = state.course;
-  if (!c) return;
+  if (!c || !state.accountId) return;
   const box = $("#chapterList");
   box.innerHTML = `<div class="muted">正在读取任务点…</div>`;
   $("#detailSummary").innerHTML = "";
   try {
-    const data = await api(`/api/courses/${c.courseId}/${c.clazzId}/videos?cpi=${c.cpi}`);
+    const data = await api(
+      acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/videos?cpi=${c.cpi}`));
     state.chapters = data.chapters || [];
     renderDetail(data.summary || {});
   } catch (e) {
@@ -239,18 +400,47 @@ function renderDetail(summary) {
   }).join("");
 
   list.querySelectorAll("[data-watch-one]").forEach((el) => {
-    el.onclick = () => startJob({ jobIds: [el.dataset.watchOne], chapterId: 0 });
+    el.onclick = () => startJob({
+      jobIds: [el.dataset.watchOne],
+      chapterId: 0,
+      batch: false,
+    });
   });
   list.querySelectorAll("[data-watch-chapter]").forEach((el) => {
-    el.onclick = () => startJob({ chapterId: Number(el.dataset.watchChapter), jobIds: [] });
+    el.onclick = () => startJob({
+      jobIds: [],
+      chapterId: Number(el.dataset.watchChapter),
+      batch: $("#allAccounts").checked,
+    });
   });
 }
 
-// ---------------------------------------------------------------- jobs
+// ------------------------------------------------------------------ jobs
 
-async function startJob(extra) {
+function targetAccounts(batch) {
+  const current = accountById(state.accountId);
+  const ids = [];
+  if (current) ids.push(current.id);
+  if (batch) {
+    for (const a of state.accounts) {
+      if (a.loggedIn && !ids.includes(a.id)) ids.push(a.id);
+    }
+  }
+  return ids;
+}
+
+async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
   const c = state.course;
   if (!c) return;
+  const ids = targetAccounts(batch);
+  if (!ids.length) {
+    alert("没有可用的账号，请先登录。");
+    return;
+  }
+  if (batch && ids.length > 1) {
+    const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 3} 个视频/账号。继续？`);
+    if (!ok) return;
+  }
   const interval = Number($("#interval").value) || 60;
   const concurrency = Number($("#concurrency").value) || 3;
   const body = {
@@ -260,63 +450,86 @@ async function startJob(extra) {
     courseName: c.courseName || c.name || "",
     interval,
     concurrency,
-    ...extra,
+    chapterId,
+    jobIds,
+    autoResolve: batch,
   };
-  try {
-    const snap = await api("/api/jobs", { method: "POST", body: JSON.stringify(body) });
-    await pollJobs(true);
-    scrollJobs();
-    if (snap && snap.id) console.log("job started", snap.id);
-  } catch (e) {
-    alert("启动失败：" + e.message);
-  }
+  const results = await Promise.allSettled(ids.map((id) =>
+    api(acctPath(id, "/jobs"), { method: "POST", body: JSON.stringify(body) })));
+  const failed = results
+    .map((r, i) => r.status === "rejected" ? `${accountLabel(ids[i])}：${r.reason.message}` : "")
+    .filter(Boolean);
+  if (failed.length) alert("部分账号启动失败：\n" + failed.join("\n"));
+  await refreshAccounts();
+  await poll(true);
+  scrollJobs();
 }
 
 function scrollJobs() {
   const el = $("#jobsSection");
-  el.classList.remove("hidden");
   el.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function pollJobs(initial = false) {
+async function poll(initial = false) {
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
-  let data;
+  let accData;
+  let jobData;
   try {
-    data = await api("/api/jobs");
+    [accData, jobData] = await Promise.all([api("/api/accounts"), api("/api/jobs")]);
   } catch (_) {
+    state.pollTimer = setTimeout(() => poll(false), 3000);
     return;
   }
-  state.jobs = data.items || [];
+  state.accounts = accData.items || [];
+  state.summary = accData.summary || {};
+  state.jobs = jobData.items || [];
+  renderOverview();
+  renderAccounts();
+  renderJobFilter();
   renderJobs();
+
   const running = state.jobs.some((j) => j.running || j.queued);
   if (!running && state.lastRunning) {
-    // a job just finished: refresh the current course's progress
     if (state.course) refreshDetail();
   }
   state.lastRunning = running;
-  if (running || initial) {
-    state.pollTimer = setTimeout(() => pollJobs(false), 1500);
+  const delay = running || initial ? 1500 : 6000;
+  state.pollTimer = setTimeout(() => poll(false), delay);
+}
+
+function renderJobFilter() {
+  const sel = $("#jobFilter");
+  const cur = state.jobFilter;
+  sel.innerHTML = `<option value="">全部账号</option>` + state.accounts.map((a) =>
+    `<option value="${esc(a.id)}">${esc(a.name || a.phone)}</option>`).join("");
+  if (cur && state.accounts.some((a) => a.id === cur)) {
+    sel.value = cur;
+  } else {
+    state.jobFilter = "";
+    sel.value = "";
   }
 }
 
 function renderJobs() {
-  const section = $("#jobsSection");
-  if (!state.jobs.length) {
-    section.classList.add("hidden");
-    return;
-  }
-  section.classList.remove("hidden");
+  const hint = $("#jobHint");
   const running = state.jobs.filter((j) => j.running).length;
   const queued = state.jobs.filter((j) => j.queued).length;
-  $("#jobHint").textContent = running
+  hint.textContent = running
     ? `${running} 个任务进行中${queued ? `，${queued} 个排队` : ""}`
     : queued ? `${queued} 个任务排队中` : "空闲";
 
-  // pollJobs re-renders this list every 1.5s; remember each panel's scroll
-  // position so the periodic refresh does not yank it around.
+  const list = state.jobs.filter((j) =>
+    !state.jobFilter || j.accountId === state.jobFilter);
+  if (!list.length) {
+    $("#jobList").innerHTML = `<div class="muted">暂无任务。</div>`;
+    return;
+  }
+
+  // poll() re-renders this list periodically; remember scroll positions so the
+  // refresh does not yank the panels around.
   const scrollState = {};
   document.querySelectorAll(".job").forEach((el) => {
     const id = el.dataset.jobId;
@@ -333,22 +546,21 @@ function renderJobs() {
     };
   });
 
-  $("#jobList").innerHTML = state.jobs.map((j) => {
+  $("#jobList").innerHTML = list.map((j) => {
     const badge = j.running
       ? '<span class="badge running">进行中</span>'
       : j.queued
         ? '<span class="badge pending">排队中</span>'
         : j.error
           ? '<span class="badge failed">已停止</span>'
-          : '<span class="badge done">已完成</span>';
-    const meta = `${fmtTime(j.created)} · ${j.done}/${j.total} 个视频`;
+          : '<span class="badge done">已结束</span>';
+    const meta = `<span class="acct-chip">${esc(accountLabel(j.accountId))}</span> · ${fmtTime(j.created)} · ${j.done}/${j.total} 个视频`;
     const stop = (j.running || j.queued)
       ? `<button class="tiny danger" data-stop="${esc(j.id)}">停止</button>`
       : "";
     const videos = (j.videos || []).map((v) => {
-      // Show timeline coverage, not the resume point: watchTime accumulates
-      // across sessions, so a video can already be 78% covered while this
-      // job resumes playback at 51%. Show both when they differ.
+      // Timeline coverage is based on accumulated watch time, while the job
+      // resumes from the last playback position. Show both when they differ.
       const watched = Math.max(Number(v.playingTime) || 0, (Number(v.watchTime) || 0) / 1000);
       const pct = v.duration ? Math.min(100, Math.round((watched / v.duration) * 100)) : 0;
       const posPct = v.duration ? Math.min(100, Math.round((Number(v.playingTime) || 0) / v.duration * 100)) : 0;
@@ -378,12 +590,10 @@ function renderJobs() {
   document.querySelectorAll("[data-stop]").forEach((el) => {
     el.onclick = async () => {
       el.disabled = true;
-      try { await api(`/api/jobs/${el.dataset.stop}/stop`, { method: "POST" }); } catch (_) {}
-      pollJobs(true);
+      try { await api(`/api/jobs/${encodeURIComponent(el.dataset.stop)}/stop`, { method: "POST" }); } catch (_) {}
+      await poll(true);
     };
   });
-  // Restore scroll positions. The log panel only follows new lines when the
-  // user was already at the bottom, otherwise their scroll position is kept.
   document.querySelectorAll(".job").forEach((el) => {
     const st = scrollState[el.dataset.jobId];
     const videos = el.querySelector(".job-videos");
@@ -397,40 +607,41 @@ function renderJobs() {
   });
 }
 
-// --------------------------------------------------------------- events
+// ---------------------------------------------------------------- events
 
-$("#loginForm").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const msg = $("#loginMsg");
-  msg.className = "msg";
-  msg.textContent = "正在登录…";
-  try {
-    await api("/api/login", {
-      method: "POST",
-      body: JSON.stringify({ phone: $("#phone").value.trim(), password: $("#password").value }),
-    });
-    msg.className = "msg good";
-    msg.textContent = "登录成功";
-    state.status = await api("/api/status");
-    renderStatus();
-    await loadCourses();
-    await pollJobs(true);
-  } catch (e) {
-    msg.className = "msg bad";
-    msg.textContent = e.message;
-  }
-});
-
-$("#refreshCourses").onclick = loadCourses;
-$("#showEnded").onchange = loadCourses;
-$("#backBtn").onclick = () => $("#detailSection").classList.add("hidden");
-$("#refreshDetail").onclick = refreshDetail;
-$("#watchAll").onclick = () => {
-  const c = state.course;
-  if (!c) return;
-  const n = Number($("#concurrency").value) || 3;
-  if (!confirm(`开始刷《${c.courseName || c.name}》所有未完成视频？\n\n并发 ${n} 个视频。\n注意：超星按真实观看时长累计，长视频会跑较久；并发越高越容易被风控。`)) return;
-  startJob({ chapterId: 0, jobIds: [] });
-};
+function bindEvents() {
+  $("#addAccountForm").addEventListener("submit", addAccount);
+  $("#loginAllBtn").onclick = loginAll;
+  $("#refreshAccounts").onclick = () => refreshAccounts();
+  $("#refreshCourses").onclick = loadCourses;
+  $("#showEnded").onchange = loadCourses;
+  $("#backAccounts").onclick = () => {
+    $("#coursesSection").classList.add("hidden");
+    $("#detailSection").classList.add("hidden");
+    state.accountId = null;
+    state.course = null;
+    state.chapters = [];
+    renderAccounts();
+  };
+  $("#backBtn").onclick = () => {
+    $("#detailSection").classList.add("hidden");
+    state.course = null;
+    state.chapters = [];
+  };
+  $("#refreshDetail").onclick = refreshDetail;
+  $("#jobFilter").onchange = () => {
+    state.jobFilter = $("#jobFilter").value;
+    renderJobs();
+  };
+  $("#watchAll").onclick = () => {
+    const c = state.course;
+    if (!c) return;
+    const batch = $("#allAccounts").checked;
+    const n = Number($("#concurrency").value) || 3;
+    const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
+    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成视频？\n\n每账号并发 ${n} 个视频。\n注意：超星按真实观看时长累计，长视频会跑较久；并发越高越容易被风控。`)) return;
+    startJob({ chapterId: 0, jobIds: [], batch });
+  };
+}
 
 boot();

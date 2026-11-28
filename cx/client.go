@@ -250,6 +250,18 @@ func (c *Client) Me() (*Me, error) {
 	return c.me, nil
 }
 
+// CachedMe returns the last known user without touching the network. It is
+// used by the admin dashboard to show login state without re-authenticating
+// every account on every poll.
+func (c *Client) CachedMe() (*Me, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.logout || c.me == nil {
+		return nil, false
+	}
+	return c.me, true
+}
+
 func (c *Client) Logout() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1049,8 +1061,9 @@ func DecodeJSON(data []byte, out any) error {
 	return dec.Decode(out)
 }
 
-// LoginWith switches to a new account (or updates the current credentials).
-func (c *Client) LoginWith(phone, password string) (*Me, error) {
+// SetCredentials replaces the account credentials and clears the cached
+// session. The next request will log in with the new credentials.
+func (c *Client) SetCredentials(phone, password string) {
 	c.mu.Lock()
 	c.Phone = phone
 	c.Password = password
@@ -1058,5 +1071,10 @@ func (c *Client) LoginWith(phone, password string) (*Me, error) {
 	c.me = nil
 	c.loggedAt = time.Time{}
 	c.mu.Unlock()
+}
+
+// LoginWith switches to a new account (or updates the current credentials).
+func (c *Client) LoginWith(phone, password string) (*Me, error) {
+	c.SetCredentials(phone, password)
 	return c.Login(true)
 }

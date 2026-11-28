@@ -22,25 +22,31 @@ import (
 var embedded embed.FS
 
 var (
-	client  *cx.Client
-	manager = cx.NewManager()
+	hub       *Hub
+	imageHTTP = &http.Client{Timeout: 30 * time.Second}
 )
 
 func main() {
 	loadDotEnv(".env")
 	port := envOr("PORT", "8090")
-	client = cx.New(os.Getenv("CX_PHONE"), os.Getenv("CX_PASSWORD"))
+	hub = NewHub()
+	hub.LoginAll()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", handleStatus)
-	mux.HandleFunc("POST /api/login", handleLogin)
-	mux.HandleFunc("POST /api/logout", handleLogout)
-	mux.HandleFunc("POST /api/relogin", handleRelogin)
-	mux.HandleFunc("GET /api/courses", handleCourses)
-	mux.HandleFunc("GET /api/courses/{courseId}/{clazzId}/videos", handleVideos)
-	mux.HandleFunc("GET /api/courses/{courseId}/{clazzId}/attachments", handleAttachments)
+
+	mux.HandleFunc("GET /api/accounts", handleAccounts)
+	mux.HandleFunc("POST /api/accounts", handleAddAccount)
+	mux.HandleFunc("DELETE /api/accounts/{id}", handleDeleteAccount)
+	mux.HandleFunc("POST /api/accounts/{id}/login", handleAccountLogin)
+	mux.HandleFunc("POST /api/accounts/{id}/relogin", handleAccountLogin)
+	mux.HandleFunc("POST /api/accounts/{id}/logout", handleAccountLogout)
+	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/attachments", handleAccountAttachments)
+	mux.HandleFunc("POST /api/accounts/{id}/jobs", handleAccountStartJob)
+
 	mux.HandleFunc("GET /api/jobs", handleJobs)
-	mux.HandleFunc("POST /api/jobs", handleStartJob)
 	mux.HandleFunc("GET /api/jobs/{id}", handleJob)
 	mux.HandleFunc("POST /api/jobs/{id}/stop", handleStopJob)
 	mux.HandleFunc("GET /api/img", handleImage)
@@ -52,7 +58,8 @@ func main() {
 	mux.Handle("/", http.FileServer(http.FS(static)))
 
 	addr := ":" + port
-	log.Printf("超星刷课控制台: http://localhost%s", addr)
+	log.Printf("超星多账号刷课控制台: http://localhost%s", addr)
+	log.Printf("已加载 %d 个账号，数据保存在 %s", len(hub.List()), accountsFile)
 	if err := http.ListenAndServe(addr, withCORS(mux)); err != nil {
 		log.Fatal(err)
 	}
@@ -62,7 +69,7 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -74,24 +81,17 @@ func withCORS(next http.Handler) http.Handler {
 // ----------------------------------------------------------------- handlers
 
 func handleStatus(w http.ResponseWriter, r *http.Request) {
-	self := map[string]any{
-		"hasCredentials": client.HasCredentials(),
-		"phone":          client.Phone,
-		"activeJob":      manager.Active(),
-	}
-	me, err := client.Me()
-	if err != nil {
-		self["loggedIn"] = false
-		self["error"] = err.Error()
-		writeJSON(w, 200, self)
-		return
-	}
-	self["loggedIn"] = true
-	self["me"] = me
-	writeJSON(w, 200, self)
+	writeJSON(w, 200, hub.Summary())
 }
 
-func handleLogin(w http.ResponseWriter, r *http.Request) {
+func handleAccounts(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"items":   hub.Views(),
+		"summary": hub.Summary(),
+	})
+}
+
+func handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone    string `json:"phone"`
 		Password string `json:"password"`
@@ -105,30 +105,53 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请输入手机号和密码")
 		return
 	}
-	me, err := client.LoginWith(req.Phone, req.Password)
-	if err != nil {
-		writeErr(w, 401, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "me": me})
+	acct := hub.Add(req.Phone, req.Password)
+	_, err := acct.login(true)
+	view := acct.view()
+	writeJSON(w, 200, map[string]any{
+		"ok":      err == nil,
+		"account": view,
+		"error":   view.Error,
+	})
 }
 
-func handleLogout(w http.ResponseWriter, r *http.Request) {
-	client.Logout()
+func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !hub.Remove(id) {
+		writeErr(w, 404, "账号不存在")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func handleRelogin(w http.ResponseWriter, r *http.Request) {
-	me, err := client.Relogin()
+func handleAccountLogin(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	me, err := acct.login(true)
 	if err != nil {
 		writeErr(w, 401, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "me": me})
+	writeJSON(w, 200, map[string]any{"ok": true, "me": me, "account": acct.view()})
 }
 
-func handleCourses(w http.ResponseWriter, r *http.Request) {
-	courses, err := client.Courses()
+func handleAccountLogout(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	acct.logout()
+	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
+}
+
+func handleAccountCourses(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	courses, err := acct.client.Courses()
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -144,7 +167,11 @@ func handleCourses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
 }
 
-func handleVideos(w http.ResponseWriter, r *http.Request) {
+func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
 	courseID, _ := strconv.ParseInt(r.PathValue("courseId"), 10, 64)
 	clazzID, _ := strconv.ParseInt(r.PathValue("clazzId"), 10, 64)
 	cpi, _ := strconv.ParseInt(r.URL.Query().Get("cpi"), 10, 64)
@@ -152,7 +179,7 @@ func handleVideos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少课程参数")
 		return
 	}
-	chapters, err := client.TaskPoints(courseID, clazzID, cpi)
+	chapters, err := acct.client.TaskPoints(courseID, clazzID, cpi)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -204,7 +231,11 @@ func countDone(v []cx.VideoTask) int {
 	return n
 }
 
-func handleAttachments(w http.ResponseWriter, r *http.Request) {
+func handleAccountAttachments(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
 	courseID, _ := strconv.ParseInt(r.PathValue("courseId"), 10, 64)
 	clazzID, _ := strconv.ParseInt(r.PathValue("clazzId"), 10, 64)
 	cpi, _ := strconv.ParseInt(r.URL.Query().Get("cpi"), 10, 64)
@@ -213,7 +244,7 @@ func handleAttachments(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少 chapterId")
 		return
 	}
-	atts, err := client.ChapterAttachments(courseID, clazzID, cpi, chapterID)
+	atts, err := acct.client.ChapterAttachments(courseID, clazzID, cpi, chapterID)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -222,11 +253,11 @@ func handleAttachments(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleJobs(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"items": manager.List()})
+	writeJSON(w, 200, map[string]any{"items": hub.Jobs()})
 }
 
 func handleJob(w http.ResponseWriter, r *http.Request) {
-	snap, ok := manager.Get(r.PathValue("id"))
+	snap, ok := hub.GetJob(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "任务不存在")
 		return
@@ -235,14 +266,18 @@ func handleJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleStopJob(w http.ResponseWriter, r *http.Request) {
-	if !manager.Stop(r.PathValue("id")) {
+	if !hub.StopJob(r.PathValue("id")) {
 		writeErr(w, 404, "任务不存在")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-func handleStartJob(w http.ResponseWriter, r *http.Request) {
+func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		CourseID    int64    `json:"courseId"`
 		ClazzID     int64    `json:"clazzId"`
@@ -252,12 +287,29 @@ func handleStartJob(w http.ResponseWriter, r *http.Request) {
 		Interval    int      `json:"interval"`
 		Concurrency int      `json:"concurrency"`
 		CourseName  string   `json:"courseName"`
+		AutoResolve bool     `json:"autoResolve"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	if req.CourseID == 0 || req.ClazzID == 0 || req.Cpi == 0 {
+	title := req.CourseName
+	if title == "" {
+		title = fmt.Sprintf("课程 %d", req.CourseID)
+	}
+	course := cx.Course{
+		CourseID: req.CourseID, ClazzID: req.ClazzID, Cpi: req.Cpi,
+		CourseName: title, Name: title,
+	}
+	if req.AutoResolve {
+		resolved, found := resolveCourse(acct, req.CourseID, req.ClazzID, req.CourseName)
+		if !found {
+			writeErr(w, 404, "该账号下未找到这门课程")
+			return
+		}
+		course = resolved
+	}
+	if course.CourseID == 0 || course.ClazzID == 0 || course.Cpi == 0 {
 		writeErr(w, 400, "缺少课程参数")
 		return
 	}
@@ -265,12 +317,7 @@ func handleStartJob(w http.ResponseWriter, r *http.Request) {
 	if interval == 0 {
 		interval = 60 * time.Second
 	}
-	title := req.CourseName
-	if title == "" {
-		title = fmt.Sprintf("课程 %d", req.CourseID)
-	}
-	course := cx.Course{CourseID: req.CourseID, ClazzID: req.ClazzID, Cpi: req.Cpi, CourseName: title, Name: title}
-	snap, err := manager.Start(client, course, cx.WatchOptions{
+	snap, err := acct.manager.Start(acct.client, course, cx.WatchOptions{
 		ChapterID:   req.ChapterID,
 		JobIDs:      req.JobIDs,
 		Interval:    interval,
@@ -281,6 +328,43 @@ func handleStartJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, snap)
+}
+
+// resolveCourse finds the same course on another account, first by IDs and
+// then by name, so the admin can start one course across several accounts.
+func resolveCourse(acct *Account, courseID, clazzID int64, name string) (cx.Course, bool) {
+	courses, err := acct.client.Courses()
+	if err != nil {
+		return cx.Course{}, false
+	}
+	for _, c := range courses {
+		if c.CourseID == courseID && c.ClazzID == clazzID {
+			return c, true
+		}
+	}
+	name = strings.TrimSpace(name)
+	if name != "" {
+		for _, c := range courses {
+			if c.CourseName == name || c.Name == name {
+				return c, true
+			}
+		}
+		for _, c := range courses {
+			if c.CourseName != "" && strings.Contains(c.CourseName, name) {
+				return c, true
+			}
+		}
+	}
+	return cx.Course{}, false
+}
+
+func lookupAccount(w http.ResponseWriter, r *http.Request) (*Account, bool) {
+	acct, ok := hub.Get(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "账号不存在")
+		return nil, false
+	}
+	return acct, true
 }
 
 // ------------------------------------------------------------------- images
@@ -303,7 +387,7 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 	req, _ := http.NewRequest(http.MethodGet, u.String(), nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
-	resp, err := client.HTTP().Do(req)
+	resp, err := imageHTTP.Do(req)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
