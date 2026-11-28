@@ -1,0 +1,1041 @@
+// Package cx is a small client for the Chaoxing / Xuexitong web APIs.
+//
+// It implements the read endpoints used by the dashboard and the video
+// heartbeat endpoint used by the automatic "watch video" jobs.
+package cx
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	passport  = "https://passport2.chaoxing.com"
+	loginPage = passport + "/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F"
+
+	moocAPI  = "https://mooc1-api.chaoxing.com"
+	mooc1    = "https://mooc1.chaoxing.com"
+	stat     = "https://stat2-ans.chaoxing.com"
+	statAPI  = stat + "/stat2"
+	videoRef = mooc1 + "/ananas/modules/video/index.html?v=2026-1113-2201"
+
+	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+var aesKey = []byte("u2oh6Vu^HWe4_AES")
+
+// ErrAuth means the user has to log in again.
+var ErrAuth = errors.New("需要重新登录")
+
+// ErrChapterLocked means the chapter is gated behind a previous task/quiz.
+var ErrChapterLocked = errors.New("章节未开放")
+
+// HTTPError is returned for non-2xx responses.
+type HTTPError struct {
+	Code int
+	URL  string
+}
+
+func (e *HTTPError) Error() string {
+	if e.Code == http.StatusForbidden {
+		return "超星返回 403：课程可能已结束、章节未开放、无权限或会话异常"
+	}
+	return fmt.Sprintf("超星返回 HTTP %d: %s", e.Code, e.URL)
+}
+
+type Client struct {
+	Phone    string
+	Password string
+
+	http *http.Client
+
+	mu        sync.Mutex
+	sessionMu sync.RWMutex
+	me        *Me
+	loggedAt  time.Time
+	logout    bool
+}
+
+type Me struct {
+	UID       string `json:"uid"`
+	Name      string `json:"name"`
+	StudentNo string `json:"studentNo"`
+	Phone     string `json:"phone"`
+	School    string `json:"school"`
+	FID       string `json:"fid"`
+	Avatar    string `json:"avatar"`
+}
+
+type Course struct {
+	Name         string `json:"name"`
+	CourseName   string `json:"courseName"`
+	CourseID     int64  `json:"courseId"`
+	ClazzID      int64  `json:"clazzId"`
+	Cpi          int64  `json:"cpi"`
+	Teacher      string `json:"teacher"`
+	StudentCount any    `json:"studentCount"`
+	Image        string `json:"image"`
+	BeginDate    any    `json:"beginDate"`
+	EndDate      any    `json:"endDate"`
+	State        int    `json:"state"`
+	RoleType     any    `json:"roleType"`
+	BelongSchool any    `json:"belongSchool"`
+}
+
+func newHTTPClient() *http.Client {
+	jar, _ := cookiejar.New(nil)
+	return &http.Client{Jar: jar, Timeout: 40 * time.Second}
+}
+
+func New(phone, password string) *Client {
+	return &Client{
+		Phone:    phone,
+		Password: password,
+		http:     newHTTPClient(),
+	}
+}
+
+func (c *Client) httpClient() *http.Client {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.http
+}
+
+func (c *Client) resetSession() {
+	c.sessionMu.Lock()
+	c.http = newHTTPClient()
+	c.sessionMu.Unlock()
+}
+
+func (c *Client) HasCredentials() bool { return c.Phone != "" && c.Password != "" }
+
+func (c *Client) HTTP() *http.Client { return c.httpClient() }
+
+// ---------------------------------------------------------------- encryption
+
+func aesEncrypt(msg string) (string, error) {
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		return "", err
+	}
+	padLen := aes.BlockSize - len(msg)%aes.BlockSize
+	data := make([]byte, len(msg)+padLen)
+	copy(data, msg)
+	for i := len(msg); i < len(data); i++ {
+		data[i] = byte(padLen)
+	}
+	out := make([]byte, len(data))
+	cipher.NewCBCEncrypter(block, aesKey).CryptBlocks(out, data)
+	return base64.StdEncoding.EncodeToString(out), nil
+}
+
+// ---------------------------------------------------------------------- login
+
+func (c *Client) Login(force bool) (*Me, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.logout && !force {
+		return nil, ErrAuth
+	}
+	if !c.HasCredentials() {
+		return nil, errors.New("请输入账号和密码")
+	}
+	if c.me != nil && time.Since(c.loggedAt) < 10*time.Minute {
+		return c.me, nil
+	}
+	c.resetSession()
+
+	if _, _, err := c.raw(http.MethodGet, loginPage, nil, nil, ""); err != nil {
+		return nil, err
+	}
+	uname, err := aesEncrypt(c.Phone)
+	if err != nil {
+		return nil, err
+	}
+	passwd, err := aesEncrypt(c.Password)
+	if err != nil {
+		return nil, err
+	}
+	form := url.Values{
+		"fid":               {"-1"},
+		"uname":             {uname},
+		"password":          {passwd},
+		"refer":             {"https%3A%2F%2Fwww.chaoxing.com%2F"},
+		"t":                 {"true"},
+		"forbidotherlogin":  {"0"},
+		"validate":          {""},
+		"doubleFactorLogin": {"0"},
+		"independentId":     {"0"},
+		"independentNameId": {"0"},
+	}
+	resp, body, err := c.raw(http.MethodPost, passport+"/fanyalogin", nil, form, loginPage)
+	if err != nil {
+		return nil, err
+	}
+	_ = resp
+	var payload struct {
+		Status any    `json:"status"`
+		Msg    string `json:"msg"`
+		Msg2   string `json:"msg2"`
+	}
+	if err := DecodeJSON(body, &payload); err != nil {
+		return nil, fmt.Errorf("登录接口返回异常: %.200s", string(body))
+	}
+	if !boolOf(payload.Status) {
+		msg := payload.Msg2
+		if msg == "" {
+			msg = payload.Msg
+		}
+		if msg == "" {
+			msg = "登录失败，请检查账号密码"
+		}
+		return nil, errors.New(msg)
+	}
+	me, err := c.loadMe()
+	if err != nil {
+		return nil, err
+	}
+	c.me = me
+	c.loggedAt = time.Now()
+	return me, nil
+}
+
+func (c *Client) loadMe() (*Me, error) {
+	_, body, err := c.raw(http.MethodGet, "https://sso.chaoxing.com/apis/login/userLogin4Uname.do", nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Msg map[string]any `json:"msg"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Msg == nil {
+		return nil, errors.New("无法获取用户信息，登录可能已失效")
+	}
+	m := payload.Msg
+	return &Me{
+		UID:       firstStr(m, "puid", "uid"),
+		Name:      firstStr(m, "name", "nick", "uname"),
+		StudentNo: firstStr(m, "uname"),
+		Phone:     firstStr(m, "phone"),
+		School:    firstStr(m, "schoolname"),
+		FID:       firstStr(m, "fid"),
+		Avatar:    firstStr(m, "pic"),
+	}, nil
+}
+
+func (c *Client) Me() (*Me, error) {
+	if err := c.ensureLogin(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.me, nil
+}
+
+func (c *Client) Logout() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logout = true
+	c.resetSession()
+	c.me = nil
+	c.loggedAt = time.Time{}
+}
+
+func (c *Client) ensureLogin() error {
+	c.mu.Lock()
+	ok := c.me != nil && time.Since(c.loggedAt) < 10*time.Minute
+	loggedOut := c.logout
+	c.mu.Unlock()
+	if loggedOut {
+		return ErrAuth
+	}
+	if ok {
+		return nil
+	}
+	_, err := c.Login(false)
+	return err
+}
+
+// Relogin forces a fresh login (also clears a previous logout).
+func (c *Client) Relogin() (*Me, error) {
+	c.mu.Lock()
+	c.logout = false
+	c.me = nil
+	c.loggedAt = time.Time{}
+	c.mu.Unlock()
+	return c.Login(true)
+}
+
+// ------------------------------------------------------------------ requests
+
+func (c *Client) raw(method, u string, params, form url.Values, referer string) (*http.Response, []byte, error) {
+	if params != nil {
+		u += "?" + params.Encode()
+	}
+	var bodyReader io.Reader
+	if form != nil {
+		bodyReader = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequest(method, u, bodyReader)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	}
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp, nil, err
+	}
+	return resp, data, nil
+}
+
+var timeoutHints = []string{
+	"无权限的操作", "请重新登录", "长时间没有操作", "请先登录", "not login", "未登录",
+}
+
+// get performs a request after making sure we are logged in and retries once
+// when the session has expired.
+func (c *Client) get(u string, params url.Values, referer string) (*http.Response, []byte, error) {
+	return c.request(http.MethodGet, u, params, nil, referer, true)
+}
+
+func (c *Client) post(u string, params, form url.Values, referer string) (*http.Response, []byte, error) {
+	return c.request(http.MethodPost, u, params, form, referer, true)
+}
+
+func (c *Client) request(method, u string, params, form url.Values, referer string, retry bool) (*http.Response, []byte, error) {
+	if err := c.ensureLogin(); err != nil {
+		return nil, nil, err
+	}
+	resp, body, err := c.raw(method, u, params, form, referer)
+	if err != nil {
+		return nil, nil, err
+	}
+	if retry {
+		s := string(body)
+		for _, h := range timeoutHints {
+			if strings.Contains(s, h) {
+				c.mu.Lock()
+				c.me = nil
+				c.mu.Unlock()
+				if _, lerr := c.Login(false); lerr != nil {
+					return nil, nil, lerr
+				}
+				return c.request(method, u, params, form, referer, false)
+			}
+		}
+	}
+	return resp, body, nil
+}
+
+func (c *Client) getJSON(u string, params url.Values, referer string, out any) error {
+	resp, body, err := c.get(u, params, referer)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &HTTPError{Code: resp.StatusCode, URL: u}
+	}
+	if err := DecodeJSON(body, out); err != nil {
+		return fmt.Errorf("%s 返回非 JSON: %.200s", u, string(body))
+	}
+	return nil
+}
+
+func (c *Client) postJSON(u string, params, form url.Values, referer string, out any) error {
+	resp, body, err := c.post(u, params, form, referer)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &HTTPError{Code: resp.StatusCode, URL: u}
+	}
+	if err := DecodeJSON(body, out); err != nil {
+		return fmt.Errorf("%s 返回非 JSON: %.200s", u, string(body))
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- data: list
+
+func (c *Client) Courses() ([]Course, error) {
+	var payload struct {
+		ChannelList []struct {
+			Content struct {
+				ID           int64  `json:"id"`
+				Cpi          int64  `json:"cpi"`
+				Name         string `json:"name"`
+				State        int    `json:"state"`
+				StudentCount any    `json:"studentcount"`
+				Begin        any    `json:"beginDate"`
+				End          any    `json:"endDate"`
+				Role         any    `json:"roletype"`
+				Course       struct {
+					Data []map[string]any `json:"data"`
+				} `json:"course"`
+			} `json:"content"`
+		} `json:"channelList"`
+	}
+	if err := c.getJSON(moocAPI+"/mycourse/backclazzdata", nil, "https://i.chaoxing.com/base", &payload); err != nil {
+		return nil, err
+	}
+	out := make([]Course, 0, len(payload.ChannelList))
+	for _, ch := range payload.ChannelList {
+		ct := ch.Content
+		if ct.ID == 0 || len(ct.Course.Data) == 0 {
+			continue
+		}
+		info := ct.Course.Data[0]
+		courseID := int64Of(info["id"])
+		if courseID == 0 {
+			continue
+		}
+		out = append(out, Course{
+			Name:         ct.Name,
+			CourseName:   strOf(info["name"]),
+			CourseID:     courseID,
+			ClazzID:      ct.ID,
+			Cpi:          ct.Cpi,
+			Teacher:      strings.TrimSpace(strOf(info["teacherfactor"])),
+			StudentCount: ct.StudentCount,
+			Image:        strOf(info["imageurl"]),
+			BeginDate:    ct.Begin,
+			EndDate:      ct.End,
+			State:        ct.State,
+			RoleType:     ct.Role,
+			BelongSchool: info["belongSchoolId"],
+		})
+	}
+	return out, nil
+}
+
+// ------------------------------------------------------------- data: points
+
+type StatContext struct {
+	PEnc    string
+	JobEnc  string
+	OpenC   string
+	Page    string
+	Context string
+}
+
+func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error) {
+	params := url.Values{
+		"courseid": {i64(courseID)},
+		"clazzid":  {i64(clazzID)},
+		"cpi":      {i64(cpi)},
+	}
+	_, body, err := c.get(stat+"/study-data/index", params, "https://i.chaoxing.com/base")
+	if err != nil {
+		return nil, err
+	}
+	html := string(body)
+	grab := func(re string) string {
+		m := regexp.MustCompile(re).FindStringSubmatch(html)
+		if len(m) > 1 {
+			return m[1]
+		}
+		return ""
+	}
+	return &StatContext{
+		PEnc:    grab(`id="pEnc"[^>]*value="([^"]*)"`),
+		JobEnc:  grab(`var jobEnc = '([^']*)'`),
+		OpenC:   grab(`var openc = '([^']*)'`),
+		Context: "/stat2",
+		Page: stat + "/study-data/index?courseid=" + i64(courseID) +
+			"&clazzid=" + i64(clazzID) + "&cpi=" + i64(cpi),
+	}, nil
+}
+
+type VideoTask struct {
+	Name          string  `json:"name"`
+	Type          string  `json:"type"`
+	Status        string  `json:"status"`
+	Status0       *int    `json:"status0"`
+	Finished      bool    `json:"finished"`
+	Intro         string  `json:"intro"`
+	CompleteTime  string  `json:"completeTime"`
+	WatchTime     int64   `json:"watchTime"`     // milliseconds
+	WatchTimeText string  `json:"watchTimeText"` // e.g. "1.0分钟"
+	Progress      float64 `json:"progress"`      // covered percentage
+	ChapterID     int64   `json:"chapterId"`
+	JobID         string  `json:"jobId"`
+}
+
+type ChapterTasks struct {
+	ID              int64       `json:"id"`
+	Label           string      `json:"label"`
+	Name            string      `json:"name"`
+	CombineName     string      `json:"combineName"`
+	CompletePercent float64     `json:"completePercent"`
+	Tasks           []VideoTask `json:"tasks"`
+}
+
+func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
+	ctx, err := c.StatContext(courseID, clazzID, cpi)
+	if err != nil {
+		return nil, err
+	}
+	penc := ctx.JobEnc
+	if penc == "" {
+		penc = ctx.PEnc
+	}
+	type rawTask struct {
+		Name         string `json:"name"`
+		Type         string `json:"type"`
+		Status       string `json:"status"`
+		Status0      *int   `json:"status0"`
+		Intro        string `json:"intro"`
+		CompleteTime string `json:"completeTime"`
+		ChapterID    int64  `json:"chapterId"`
+		JobID        any    `json:"jobId"`
+		List         []struct {
+			WatchTime    int64   `json:"watchTime"`
+			WatchTimeStr string  `json:"watchTimeStr"`
+			Width        float64 `json:"width"`
+		} `json:"list"`
+	}
+	type rawChapter struct {
+		ID              int64     `json:"id"`
+		Label           string    `json:"label"`
+		Name            string    `json:"name"`
+		CombineName     string    `json:"combineName"`
+		CompletePercent float64   `json:"completePercent"`
+		List            []rawTask `json:"list"`
+	}
+	type page struct {
+		Data struct {
+			Results  []rawChapter `json:"results"`
+			PageInfo struct {
+				TotalPage int `json:"totalPage"`
+			} `json:"pageInfo"`
+		} `json:"data"`
+	}
+	var out []ChapterTasks
+	totalPage := 1
+	for p := 1; p <= totalPage && p <= 30; p++ {
+		var pg page
+		params := url.Values{
+			"clazzid":  {i64(clazzID)},
+			"courseid": {i64(courseID)},
+			"cpi":      {i64(cpi)},
+			"ut":       {"s"},
+			"pEnc":     {penc},
+			"page":     {strconv.Itoa(p)},
+			"pageSize": {"16"},
+			"status":   {""},
+		}
+		if err := c.getJSON(statAPI+"/task/s/progress/detail", params, ctx.Page, &pg); err != nil {
+			return nil, err
+		}
+		totalPage = pg.Data.PageInfo.TotalPage
+		if totalPage < 1 {
+			totalPage = 1
+		}
+		for _, ch := range pg.Data.Results {
+			row := ChapterTasks{
+				ID:              ch.ID,
+				Label:           ch.Label,
+				Name:            ch.Name,
+				CombineName:     ch.CombineName,
+				CompletePercent: ch.CompletePercent,
+			}
+			if row.CombineName == "" {
+				row.CombineName = strings.TrimSpace(ch.Label + " " + ch.Name)
+			}
+			for _, t := range ch.List {
+				item := VideoTask{
+					Name:         t.Name,
+					Type:         t.Type,
+					Status:       t.Status,
+					Status0:      t.Status0,
+					Intro:        t.Intro,
+					CompleteTime: t.CompleteTime,
+					ChapterID:    t.ChapterID,
+					JobID:        strOf(t.JobID),
+				}
+				if item.ChapterID == 0 {
+					item.ChapterID = ch.ID
+				}
+				item.Finished = (t.Status0 != nil && *t.Status0 == 1) || t.Status == "已完成"
+				if len(t.List) > 0 {
+					item.WatchTime = t.List[0].WatchTime
+					item.WatchTimeText = t.List[0].WatchTimeStr
+					item.Progress = t.List[0].Width
+				}
+				row.Tasks = append(row.Tasks, item)
+			}
+			out = append(out, row)
+		}
+	}
+	return out, nil
+}
+
+// --------------------------------------------------------- data: attachments
+
+type Attachment struct {
+	Type                string         `json:"type"`
+	Name                string         `json:"name"`
+	ObjectID            string         `json:"objectId"`
+	JobID               string         `json:"jobId"`
+	AttDuration         int            `json:"attDuration"`
+	AttDurationEnc      string         `json:"attDurationEnc"`
+	OtherInfo           string         `json:"otherInfo"`
+	VideoFaceCaptureEnc string         `json:"videoFaceCaptureEnc"`
+	PlayTime            int64          `json:"playTime"` // milliseconds
+	IsPassed            *bool          `json:"isPassed"`
+	Mid                 string         `json:"mid"`
+	RT                  string         `json:"rt"`
+	Card                int            `json:"card"`
+	Module              string         `json:"module"`
+	Property            map[string]any `json:"-"`
+}
+
+func (a Attachment) Passed() bool { return a.IsPassed != nil && *a.IsPassed }
+
+// ChapterAttachments fetches every card in a chapter and returns the
+// attachments found in mArg.
+func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]Attachment, error) {
+	studyURL := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
+	resp, body, err := c.get(
+		mooc1+"/mooc-ans/mycourse/studentstudyAjax",
+		url.Values{
+			"courseId":  {i64(courseID)},
+			"clazzid":   {i64(clazzID)},
+			"chapterId": {i64(chapterID)},
+			"cpi":       {i64(cpi)},
+		},
+		studyURL,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = resp
+	cardCount := 0
+	if m := regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`).FindSubmatch(body); len(m) > 1 {
+		cardCount, _ = strconv.Atoi(string(m[1]))
+	}
+	if cardCount < 1 {
+		// Some templates omit cardcount; probing a few cards is cheaper than
+		// missing a video that lives in card 2/3.
+		cardCount = 3
+	}
+	if cardCount > 16 {
+		cardCount = 16
+	}
+	var out []Attachment
+	seen := map[string]bool{}
+	for num := 0; num < cardCount; num++ {
+		params := url.Values{
+			"clazzid":       {i64(clazzID)},
+			"courseid":      {i64(courseID)},
+			"knowledgeid":   {i64(chapterID)},
+			"num":           {strconv.Itoa(num)},
+			"ut":            {"s"},
+			"cpi":           {i64(cpi)},
+			"v":             {"2025-0424-1038-3"},
+			"mooc2":         {"1"},
+			"isMicroCourse": {"false"},
+			"editorPreview": {"0"},
+		}
+		_, page, err := c.get(mooc1+"/mooc-ans/knowledge/cards", params, studyURL)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(string(page), "章节未开放") {
+			return nil, ErrChapterLocked
+		}
+		arg := extractJSONAfter(string(page), "mArg = {")
+		if arg == nil {
+			continue
+		}
+		raw, _ := arg["attachments"].([]any)
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			a := normalizeAttachment(m, num)
+			if a.ObjectID == "" && a.JobID == "" {
+				continue
+			}
+			key := a.ObjectID + "|" + a.JobID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
+func normalizeAttachment(m map[string]any, card int) Attachment {
+	prop, _ := m["property"].(map[string]any)
+	a := Attachment{
+		Type:                strOf(m["type"]),
+		ObjectID:            firstStr(m, "objectId", "objectid"),
+		JobID:               firstStr(m, "jobid", "jobId"),
+		AttDuration:         int(int64Of(m["attDuration"])),
+		AttDurationEnc:      strOf(m["attDurationEnc"]),
+		OtherInfo:           stripCourseID(strOf(m["otherInfo"])),
+		VideoFaceCaptureEnc: strOf(m["videoFaceCaptureEnc"]),
+		PlayTime:            int64Of(m["playTime"]),
+		Mid:                 strOf(m["mid"]),
+		Card:                card,
+		Property:            prop,
+	}
+	if v, ok := m["isPassed"]; ok {
+		b := boolOf(v)
+		a.IsPassed = &b
+	}
+	if a.PlayTime == 0 {
+		a.PlayTime = int64Of(m["headOffset"])
+	}
+	if prop != nil {
+		if a.Name == "" {
+			a.Name = firstStr(prop, "name", "title", "filename")
+		}
+		if a.ObjectID == "" {
+			a.ObjectID = firstStr(prop, "objectid")
+		}
+		if a.JobID == "" {
+			a.JobID = firstStr(prop, "jobid", "_jobid")
+		}
+		if a.Module == "" {
+			a.Module = strOf(prop["module"])
+		}
+	}
+	if a.Name == "" {
+		a.Name = firstStr(m, "name", "filename")
+	}
+	if prop != nil {
+		a.RT = strOf(prop["rt"])
+	}
+	if a.RT == "" {
+		if mm := regexp.MustCompile(`-rt_([1d])`).FindStringSubmatch(a.OtherInfo); len(mm) > 1 {
+			if mm[1] == "d" {
+				a.RT = "0.9"
+			} else {
+				a.RT = "1"
+			}
+		}
+	}
+	if a.RT == "" {
+		a.RT = "0.9"
+	}
+	return a
+}
+
+func stripCourseID(other string) string {
+	if i := strings.Index(other, "&courseId="); i >= 0 {
+		return other[:i]
+	}
+	return other
+}
+
+// StudyPageURL is the original chapter study page (useful as a browser link).
+func (c *Client) StudyPageURL(courseID, clazzID, cpi, chapterID int64) string {
+	ctx, _ := c.StatContext(courseID, clazzID, cpi)
+	enc := c.courseEnc(courseID, clazzID, cpi, ctx)
+	return fmt.Sprintf("%s/mycourse/studentstudy?chapterId=%d&courseId=%d&clazzid=%d&enc=%s&mooc2=1&cpi=%d&openc=%s",
+		mooc1, chapterID, courseID, clazzID, enc, cpi, ctx.OpenC)
+}
+
+func (c *Client) courseEnc(courseID, clazzID, cpi int64, ctx *StatContext) string {
+	penc := ctx.JobEnc
+	if penc == "" {
+		penc = ctx.PEnc
+	}
+	params := url.Values{
+		"courseid": {i64(courseID)},
+		"cpi":      {i64(cpi)},
+		"clazzid":  {i64(clazzID)},
+		"ut":       {"s"},
+		"pEnc":     {penc},
+	}
+	_, body, err := c.get(statAPI+"/task/s/index", params, ctx.Page)
+	if err != nil {
+		return ""
+	}
+	if m := regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`).FindSubmatch(body); len(m) > 1 {
+		return string(m[1])
+	}
+	return ""
+}
+
+// --------------------------------------------------------------- video logs
+
+type VideoStatus struct {
+	DToken   string `json:"dtoken"`
+	Duration int    `json:"duration"`
+	Filename string `json:"filename"`
+	Status   string `json:"status"`
+}
+
+func (c *Client) VideoStatus(objectID string) (*VideoStatus, error) {
+	me, err := c.Me()
+	if err != nil {
+		return nil, err
+	}
+	params := url.Values{
+		"k":    {me.FID},
+		"flag": {"normal"},
+		"ro":   {"0"},
+		"_dc":  {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+	}
+	var st VideoStatus
+	if err := c.getJSON(mooc1+"/ananas/status/"+url.PathEscape(objectID), params, videoRef, &st); err != nil {
+		return nil, err
+	}
+	if st.DToken == "" {
+		return nil, errors.New("无法获取视频播放凭证")
+	}
+	return &st, nil
+}
+
+type VideoLogParams struct {
+	ClazzID             int64
+	Cpi                 int64
+	UserID              string
+	CourseID            int64
+	JobID               string
+	ObjectID            string
+	OtherInfo           string
+	AttDuration         int
+	AttDurationEnc      string
+	VideoFaceCaptureEnc string
+	DToken              string
+	Duration            int
+	PlayingTime         int
+	IsDrag              int
+	RT                  string
+}
+
+type VideoLogResult struct {
+	IsPassed       bool `json:"isPassed"`
+	VideoTimeLimit bool `json:"videoTimeLimit"`
+	HasJobLimit    bool `json:"hasJobLimit"`
+}
+
+func (c *Client) SendVideoLog(p VideoLogParams) (*VideoLogResult, error) {
+	if p.Duration <= 0 {
+		return nil, errors.New("视频时长未知")
+	}
+	if p.PlayingTime < 0 {
+		p.PlayingTime = 0
+	}
+	if p.PlayingTime > p.Duration {
+		p.PlayingTime = p.Duration
+	}
+	if p.AttDuration <= 0 {
+		p.AttDuration = p.Duration
+	}
+	sign := fmt.Sprintf("[%d][%s][%s][%s][%d][d_yHJ!$pdA~5][%d][0_%d]",
+		p.ClazzID, p.UserID, p.JobID, p.ObjectID, p.PlayingTime*1000, p.Duration*1000, p.Duration)
+	sum := md5.Sum([]byte(sign))
+	enc := hex.EncodeToString(sum[:])
+	rt := p.RT
+	if rt == "" {
+		rt = "0.9"
+	}
+
+	params := url.Values{
+		"clazzId":          {i64(p.ClazzID)},
+		"playingTime":      {strconv.Itoa(p.PlayingTime)},
+		"duration":         {strconv.Itoa(p.Duration)},
+		"clipTime":         {"0_" + strconv.Itoa(p.Duration)},
+		"objectId":         {p.ObjectID},
+		"otherInfo":        {p.OtherInfo},
+		"courseId":         {i64(p.CourseID)},
+		"jobid":            {p.JobID},
+		"userid":           {p.UserID},
+		"isdrag":           {strconv.Itoa(p.IsDrag)},
+		"view":             {"pc"},
+		"enc":              {enc},
+		"rt":               {rt},
+		"dtype":            {"Video"},
+		"_t":               {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+		"attDuration":      {strconv.Itoa(p.AttDuration)},
+		"attDurationEnc":   {p.AttDurationEnc},
+		"courseEngineInfo": {"false"},
+	}
+	if p.VideoFaceCaptureEnc != "" {
+		params.Set("videoFaceCaptureEnc", p.VideoFaceCaptureEnc)
+	}
+	u := fmt.Sprintf("%s/mooc-ans/multimedia/log/a/%d/%s", mooc1, p.Cpi, url.PathEscape(p.DToken))
+	var out VideoLogResult
+	if err := c.getJSON(u, params, videoRef, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ------------------------------------------------------------------- helpers
+
+func extractJSONAfter(html, marker string) map[string]any {
+	idx := strings.Index(html, marker)
+	if idx < 0 {
+		return nil
+	}
+	start := strings.Index(html[idx:], "{")
+	if start < 0 {
+		return nil
+	}
+	start += idx
+	depth, inStr, esc := 0, false, false
+	for i := start; i < len(html); i++ {
+		ch := html[i]
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case ch == '\\':
+				esc = true
+			case ch == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				var out map[string]any
+				if err := DecodeJSON([]byte(html[start:i+1]), &out); err != nil {
+					return nil
+				}
+				return out
+			}
+		}
+	}
+	return nil
+}
+
+func firstStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s := strOf(v); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func strOf(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+func int64Of(v any) int64 {
+	switch x := v.(type) {
+	case json.Number:
+		n, _ := x.Int64()
+		return n
+	case float64:
+		return int64(x)
+	case int:
+		return int64(x)
+	case int64:
+		return x
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
+	case bool:
+		if x {
+			return 1
+		}
+	}
+	return 0
+}
+
+func boolOf(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x == "true" || x == "1"
+	case float64:
+		return x != 0
+	}
+	return false
+}
+
+func i64(v int64) string { return strconv.FormatInt(v, 10) }
+
+// DecodeJSON decodes a JSON body, keeping numbers as json.Number.
+func DecodeJSON(data []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(out)
+}
+
+// LoginWith switches to a new account (or updates the current credentials).
+func (c *Client) LoginWith(phone, password string) (*Me, error) {
+	c.mu.Lock()
+	c.Phone = phone
+	c.Password = password
+	c.logout = false
+	c.me = nil
+	c.loggedAt = time.Time{}
+	c.mu.Unlock()
+	return c.Login(true)
+}

@@ -1,0 +1,613 @@
+package cx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// VideoJob is one video inside a watch job.
+type VideoJob struct {
+	ChapterID   int64  `json:"chapterId"`
+	ChapterName string `json:"chapterName"`
+	Name        string `json:"name"`
+	JobID       string `json:"jobId"`
+	Duration    int    `json:"duration"`
+	PlayingTime int    `json:"playingTime"`
+	WatchTime   int64  `json:"watchTime"`
+	Status      string `json:"status"` // pending|running|done|skipped|failed|stopped
+	Passed      bool   `json:"passed"`
+	Message     string `json:"message"`
+}
+
+type Job struct {
+	ID      string    `json:"id"`
+	Title   string    `json:"title"`
+	Created time.Time `json:"created"`
+
+	CourseID int64 `json:"courseId"`
+	ClazzID  int64 `json:"clazzId"`
+	Cpi      int64 `json:"cpi"`
+
+	mu      sync.Mutex
+	running bool
+	queued  bool
+	cancel  context.CancelFunc
+	videos  []*VideoJob
+	logs    []LogLine
+	err     string
+}
+
+type LogLine struct {
+	At   string `json:"at"`
+	Text string `json:"text"`
+}
+
+type JobSnapshot struct {
+	ID      string     `json:"id"`
+	Title   string     `json:"title"`
+	Created time.Time  `json:"created"`
+	Running bool       `json:"running"`
+	Queued  bool       `json:"queued"`
+	Error   string     `json:"error,omitempty"`
+	Videos  []VideoJob `json:"videos"`
+	Logs    []LogLine  `json:"logs"`
+	Done    int        `json:"done"`
+	Total   int        `json:"total"`
+}
+
+func (j *Job) log(format string, args ...any) {
+	line := LogLine{At: time.Now().Format("15:04:05"), Text: fmt.Sprintf(format, args...)}
+	j.mu.Lock()
+	j.logs = append(j.logs, line)
+	if len(j.logs) > 800 {
+		j.logs = j.logs[len(j.logs)-800:]
+	}
+	j.mu.Unlock()
+}
+
+func (j *Job) snapshot() JobSnapshot {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	vids := make([]VideoJob, 0, len(j.videos))
+	done := 0
+	for _, v := range j.videos {
+		vids = append(vids, *v)
+		if v.Status == "done" || v.Status == "skipped" || v.Status == "failed" {
+			done++
+		}
+	}
+	logs := make([]LogLine, len(j.logs))
+	copy(logs, j.logs)
+	return JobSnapshot{
+		ID: j.ID, Title: j.Title, Created: j.Created, Running: j.running,
+		Queued: j.queued, Error: j.err, Videos: vids, Logs: logs, Done: done, Total: len(vids),
+	}
+}
+
+// Manager owns every running watch job.
+const maxGlobalConcurrency = 8
+
+type Manager struct {
+	mu    sync.Mutex
+	sem   chan struct{}
+	jobs  map[string]*Job
+	order []string
+}
+
+func NewManager() *Manager {
+	return &Manager{
+		sem:  make(chan struct{}, maxGlobalConcurrency),
+		jobs: map[string]*Job{},
+	}
+}
+
+// WatchOptions selects which videos to watch.
+type WatchOptions struct {
+	ChapterID   int64    // 0 = all chapters
+	JobIDs      []string // empty = all unfinished videos
+	Interval    time.Duration
+	Concurrency int // videos watched in parallel, default 3
+}
+
+// Start creates and launches a background job.
+func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapshot, error) {
+	if opts.Interval <= 0 {
+		opts.Interval = 60 * time.Second
+	}
+	if opts.Interval < 5*time.Second {
+		opts.Interval = 5 * time.Second
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 3
+	}
+	if opts.Concurrency > maxGlobalConcurrency {
+		opts.Concurrency = maxGlobalConcurrency
+	}
+	tasks, err := c.TaskPoints(course.CourseID, course.ClazzID, course.Cpi)
+	if err != nil {
+		return nil, err
+	}
+	wanted := map[string]bool{}
+	for _, id := range opts.JobIDs {
+		wanted[id] = true
+	}
+	var videos []*VideoJob
+	for _, ch := range tasks {
+		if opts.ChapterID != 0 && ch.ID != opts.ChapterID {
+			continue
+		}
+		for _, t := range ch.Tasks {
+			if t.Type != "视频" && t.Type != "" {
+				continue
+			}
+			if len(wanted) > 0 && !wanted[t.JobID] {
+				continue
+			}
+			if len(wanted) == 0 && t.Finished {
+				continue
+			}
+			if t.JobID == "" {
+				continue
+			}
+			v := &VideoJob{
+				ChapterID:   ch.ID,
+				ChapterName: ch.CombineName,
+				Name:        t.Name,
+				JobID:       t.JobID,
+				WatchTime:   t.WatchTime,
+				Status:      "pending",
+			}
+			if t.Finished {
+				v.Status = "skipped"
+				v.Passed = true
+				v.Message = "已完成"
+			}
+			videos = append(videos, v)
+		}
+	}
+	if len(videos) == 0 {
+		return nil, errors.New("没有需要刷的视频任务")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &Job{
+		ID:       fmt.Sprintf("job-%d", time.Now().UnixNano()),
+		Title:    course.CourseName,
+		Created:  time.Now(),
+		CourseID: course.CourseID,
+		ClazzID:  course.ClazzID,
+		Cpi:      course.Cpi,
+		queued:   false,
+		cancel:   cancel,
+		videos:   videos,
+	}
+	job.log("创建任务：%s，共 %d 个视频，并发 %d", job.Title, len(videos), opts.Concurrency)
+	m.mu.Lock()
+	m.jobs[job.ID] = job
+	m.order = append([]string{job.ID}, m.order...)
+	m.mu.Unlock()
+
+	go func() {
+		job.mu.Lock()
+		job.running = true
+		job.mu.Unlock()
+		job.log("任务开始")
+		runJob(ctx, c, course, job, opts.Interval, opts.Concurrency, m.sem)
+		job.mu.Lock()
+		job.running = false
+		job.mu.Unlock()
+		cancel()
+	}()
+
+	snap := job.snapshot()
+	return &snap, nil
+}
+
+func runJob(ctx context.Context, c *Client, course Course, job *Job, interval time.Duration, concurrency int, sem chan struct{}) {
+	total := len(job.videos)
+	workers := concurrency
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > total {
+		workers = total
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= total {
+					return
+				}
+				v := job.videos[i]
+				if ctx.Err() != nil {
+					job.mu.Lock()
+					if v.Status == "pending" || v.Status == "running" {
+						v.Status = "stopped"
+						v.Message = "已停止"
+					}
+					job.mu.Unlock()
+					continue
+				}
+				job.mu.Lock()
+				if v.Status == "skipped" {
+					job.mu.Unlock()
+					continue
+				}
+				v.Status = "running"
+				job.mu.Unlock()
+				job.log("[%d/%d] %s", i+1, total, shortName(v.Name))
+				var passed bool
+				var err error
+				for attempt := 1; attempt <= 3; attempt++ {
+					passed, err = watchOne(ctx, c, course, job, v, interval, sem, job.log)
+					if passed || errors.Is(err, ErrChapterLocked) ||
+						errors.Is(err, context.Canceled) || ctx.Err() != nil {
+						break
+					}
+					if attempt < 3 {
+						job.log("  %s 第 %d 次未完成，5 秒后重试", shortName(v.Name), attempt)
+						if !sleepCtx(ctx, 5*time.Second) {
+							err = context.Canceled
+							break
+						}
+					}
+				}
+				job.mu.Lock()
+				v.Passed = passed
+				if err != nil {
+					switch {
+					case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+						v.Status = "stopped"
+						v.Message = "已停止"
+					case errors.Is(err, ErrChapterLocked):
+						v.Status = "skipped"
+						v.Message = "章节未开放（需先完成上一章检测）"
+					default:
+						v.Status = "failed"
+						v.Message = err.Error()
+					}
+				} else if passed {
+					v.Status = "done"
+					v.Message = "已完成"
+				} else {
+					v.Status = "failed"
+					v.Message = "未通过（服务端未确认完成）"
+				}
+				job.mu.Unlock()
+				if err != nil && !errors.Is(err, context.Canceled) {
+					job.log("  %s ! %s", shortName(v.Name), err.Error())
+				} else if passed {
+					job.log("  %s ✓ 已完成", shortName(v.Name))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	job.log("任务结束")
+}
+
+func shortName(s string) string {
+	r := []rune(s)
+	if len(r) <= 22 {
+		return s
+	}
+	return string(r[:22]) + "…"
+}
+
+func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return false, context.Canceled
+	}
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		a := &atts[i]
+		if a.JobID == v.JobID {
+			att = a
+			break
+		}
+	}
+	if att == nil {
+		// fall back: the only video in the chapter
+		for i := range atts {
+			a := &atts[i]
+			if a.Type == "video" || (a.ObjectID != "" && a.AttDuration > 0) {
+				att = a
+				break
+			}
+		}
+	}
+	if att == nil || att.ObjectID == "" {
+		return false, errors.New("未找到视频资源（可能需要在学习页手动打开）")
+	}
+	if att.Passed() {
+		return true, nil
+	}
+
+	st, err := c.VideoStatus(att.ObjectID)
+	if err != nil {
+		return false, fmt.Errorf("读取视频信息失败: %w", err)
+	}
+	duration := st.Duration
+	if duration <= 0 {
+		duration = att.AttDuration
+	}
+	if duration <= 0 {
+		return false, errors.New("视频时长未知")
+	}
+	job.mu.Lock()
+	v.Duration = duration
+	job.mu.Unlock()
+
+	me, err := c.Me()
+	if err != nil {
+		return false, err
+	}
+	start := int(att.PlayTime / 1000)
+	if start < 0 || start >= duration-2 {
+		start = 0
+	}
+	// If resuming near the end would not leave enough wall-clock time for the
+	// still-missing watch time, restart from the beginning instead.
+	if start > 0 {
+		stepGuess := int(interval.Seconds())
+		if stepGuess < 5 {
+			stepGuess = 5
+		}
+		remaining := (duration - start) + 10*stepGuess
+		need := duration - int(v.WatchTime/1000)
+		if need > 0 && remaining < need {
+			logf("  剩余时间不足以补足观看时长，从 00:00 重新观看")
+			start = 0
+		}
+	}
+	job.mu.Lock()
+	v.PlayingTime = start
+	job.mu.Unlock()
+	logf("  时长 %s，从 %s 开始", mmss(duration), mmss(start))
+
+	pt := start
+	drag := 3
+	step := int(interval.Seconds())
+	if step < 5 {
+		step = 5
+	}
+	// Stagger concurrent workers a little so heartbeats do not arrive in a burst.
+	if !sleepCtx(ctx, time.Duration(rand.IntN(1500))*time.Millisecond) {
+		return false, context.Canceled
+	}
+	base := VideoLogParams{
+		ClazzID:             course.ClazzID,
+		Cpi:                 course.Cpi,
+		UserID:              me.UID,
+		CourseID:            course.CourseID,
+		JobID:               att.JobID,
+		ObjectID:            att.ObjectID,
+		OtherInfo:           att.OtherInfo,
+		AttDuration:         att.AttDuration,
+		AttDurationEnc:      att.AttDurationEnc,
+		VideoFaceCaptureEnc: att.VideoFaceCaptureEnc,
+		DToken:              st.DToken,
+		Duration:            duration,
+		RT:                  att.RT,
+	}
+
+	// Some videos accept a single "drag to the end" event as completed.
+	// It costs one request and often finishes short videos instantly.
+	fast := base
+	fast.PlayingTime = duration
+	fast.IsDrag = 4
+	if res, ferr := c.SendVideoLog(fast); ferr == nil {
+		if res.IsPassed {
+			logf("  瞬间完成（isdrag=4）")
+			return true, nil
+		}
+		logf("  瞬间完成未通过，改为正常观看")
+	} else {
+		logf("  瞬间完成尝试失败：%v", ferr)
+	}
+
+	stuckAtEnd := 0
+	for {
+		if ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		p := base
+		p.PlayingTime = pt
+		p.IsDrag = drag
+		res, err := sendLogWithRecovery(ctx, c, p, logf)
+		if err != nil {
+			return false, fmt.Errorf("上报失败: %w", err)
+		}
+		job.mu.Lock()
+		v.PlayingTime = pt
+		job.mu.Unlock()
+		if res.IsPassed {
+			return true, nil
+		}
+		if res.HasJobLimit {
+			return false, errors.New("触发任务点数量上限，暂停本课程")
+		}
+		if res.VideoTimeLimit {
+			logf("  本次学习时长已达上限，等待 5 分钟")
+			if !sleepCtx(ctx, 5*time.Minute) {
+				return false, context.Canceled
+			}
+			continue
+		}
+		if pt >= duration {
+			stuckAtEnd++
+			if stuckAtEnd >= 10 {
+				return false, nil
+			}
+			logf("  已看完，等待服务端确认（%d/10）", stuckAtEnd)
+		} else {
+			next := pt + step
+			if next > duration {
+				next = duration
+			}
+			pt = next
+			drag = 0
+		}
+		if !sleepCtx(ctx, jitter(interval)) {
+			return false, context.Canceled
+		}
+	}
+}
+
+func sendLogWithRecovery(ctx context.Context, c *Client, p VideoLogParams, logf func(string, ...any)) (*VideoLogResult, error) {
+	res, err := c.SendVideoLog(p)
+	if err == nil {
+		return res, nil
+	}
+	if errors.Is(err, ErrAuth) {
+		if _, rerr := c.Relogin(); rerr == nil {
+			res, err = c.SendVideoLog(p)
+			if err == nil {
+				return res, nil
+			}
+		}
+	}
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Code != http.StatusForbidden {
+		return nil, err
+	}
+
+	logf("  上报 403，尝试切换 rt 重试")
+	for _, rt := range []string{"1", "0.9"} {
+		if rt == p.RT {
+			continue
+		}
+		p.RT = rt
+		if res, err = c.SendVideoLog(p); err == nil {
+			logf("  rt=%s 重试成功", rt)
+			return res, nil
+		}
+	}
+
+	logf("  刷新视频令牌后重试")
+	if st, serr := c.VideoStatus(p.ObjectID); serr == nil && st.DToken != "" {
+		p.DToken = st.DToken
+		if st.Duration > 0 {
+			p.Duration = st.Duration
+		}
+		if res, err = c.SendVideoLog(p); err == nil {
+			return res, nil
+		}
+	}
+
+	logf("  重新登录后重试")
+	if _, rerr := c.Relogin(); rerr == nil {
+		if st, serr := c.VideoStatus(p.ObjectID); serr == nil && st.DToken != "" {
+			p.DToken = st.DToken
+			if st.Duration > 0 {
+				p.Duration = st.Duration
+			}
+		}
+		if res, err = c.SendVideoLog(p); err == nil {
+			return res, nil
+		}
+	}
+	return nil, err
+}
+
+func jitter(d time.Duration) time.Duration {
+	if d <= 2*time.Second {
+		return d
+	}
+	delta := int64(d) / 10
+	return d + time.Duration(rand.Int64N(2*delta+1)) - time.Duration(delta)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (m *Manager) Stop(id string) bool {
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	j.mu.Lock()
+	if j.cancel != nil {
+		j.cancel()
+	}
+	j.mu.Unlock()
+	return true
+}
+
+func (m *Manager) Get(id string) (JobSnapshot, bool) {
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	m.mu.Unlock()
+	if !ok {
+		return JobSnapshot{}, false
+	}
+	return j.snapshot(), true
+}
+
+func (m *Manager) List() []JobSnapshot {
+	m.mu.Lock()
+	order := append([]string(nil), m.order...)
+	m.mu.Unlock()
+	out := make([]JobSnapshot, 0, len(order))
+	for _, id := range order {
+		if s, ok := m.Get(id); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *Manager) Active() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		busy := j.running || j.queued
+		j.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+func mmss(sec int) string {
+	if sec < 0 {
+		sec = 0
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}

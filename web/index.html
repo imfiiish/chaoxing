@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>超星刷课控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%235b8cff'/%3E%3Ctext x='32' y='42' font-size='28' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='white'%3ECX%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">CX</span>
+      <div>
+        <h1>超星刷课控制台</h1>
+        <p>自动观看视频 · 本地运行 · 不经过第三方服务器</p>
+      </div>
+    </div>
+    <div id="userBox" class="userbox"></div>
+  </header>
+
+  <main>
+    <section id="loginCard" class="card login hidden">
+      <h2>登录学习通</h2>
+      <p class="muted">账号密码只保存在当前服务进程内，不会写入磁盘。</p>
+      <form id="loginForm">
+        <label>手机号 / 账号<input id="phone" autocomplete="username" placeholder="手机号" /></label>
+        <label>密码<input id="password" type="password" autocomplete="current-password" placeholder="密码" /></label>
+        <button class="primary" type="submit">登录</button>
+        <p id="loginMsg" class="msg"></p>
+      </form>
+    </section>
+
+    <section id="coursesSection" class="hidden">
+      <div class="section-head">
+        <h2>我的课程</h2>
+        <div class="row">
+          <label class="toggle"><input id="showEnded" type="checkbox" /> 显示已结束课程</label>
+          <button id="refreshCourses" class="ghost">刷新</button>
+        </div>
+      </div>
+      <div id="courseGrid" class="course-grid"></div>
+    </section>
+
+    <section id="detailSection" class="hidden">
+      <div class="section-head">
+        <div>
+          <button id="backBtn" class="ghost small">← 返回课程</button>
+          <h2 id="detailTitle"></h2>
+          <p id="detailSub" class="muted"></p>
+        </div>
+        <div class="row">
+          <label class="inline">并发
+            <select id="concurrency">
+              <option value="2">2 个视频</option>
+              <option value="3" selected>3 个视频</option>
+              <option value="4">4 个视频</option>
+              <option value="5">5 个视频</option>
+              <option value="6">6 个视频</option>
+            </select>
+          </label>
+          <label class="inline">心跳间隔
+            <select id="interval">
+              <option value="60" selected>60 秒（推荐）</option>
+              <option value="45">45 秒</option>
+              <option value="30">30 秒</option>
+            </select>
+          </label>
+          <button id="watchAll" class="primary">刷完本课程视频</button>
+          <button id="refreshDetail" class="ghost">刷新进度</button>
+        </div>
+      </div>
+      <div id="detailSummary" class="summary"></div>
+      <div id="chapterList" class="chapters"></div>
+    </section>
+
+    <section id="jobsSection" class="hidden">
+      <div class="section-head">
+        <h2>任务</h2>
+        <span id="jobHint" class="muted"></span>
+      </div>
+      <div id="jobList" class="jobs"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>仅用于自己的账号；刷课结果取决于超星服务端，请保持页面关闭前的进程运行。</span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
