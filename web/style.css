@@ -171,6 +171,12 @@ button.tiny { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
 .summary .box b { display: block; font-size: 22px; font-weight: 700; }
 .summary .box span { color: var(--muted); font-size: 12px; }
 
+.task-pager {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  min-height: 24px; margin: -4px 0 12px;
+  color: var(--muted); font-size: 12px;
+}
+.task-pager b { color: var(--fg); }
 .chapters { display: grid; gap: 12px; }
 .chapter {
   border: 1px solid var(--line);

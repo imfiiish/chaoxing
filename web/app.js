@@ -15,7 +15,8 @@ const state = {
   pollTimer: null,
   lastRunning: false,
   drawerCache: {},
-  drawer: { key: null, tab: "overview" },
+  drawer: { key: null, tab: "overview", taskPage: 1 },
+  taskPageInfo: null,
   accountsKey: "",
   accountIdsKey: "",
 };
@@ -394,7 +395,7 @@ function drawerTabURL(tab, c, force = false) {
   const q = `cpi=${c.cpi}${force ? "&refresh=1" : ""}`;
   switch (tab) {
     case "overview": return `${base}/overview?${q}`;
-    case "tasks": return `${base}/videos?${q}`;
+    case "tasks": return `${base}/videos?${q}&page=${state.drawer.taskPage || 1}`;
     case "works": return `${base}/works?${q}`;
     case "exams": return `${base}/exams?${q}`;
     case "chapterExams": return `${base}/chapter-exams?${q}`;
@@ -409,6 +410,7 @@ async function openCourse(course) {
   state.chapters = [];
   state.courseSummary = null;
   state.taskWarning = "";
+  state.taskPageInfo = null;
   state.workByJob = new Map();
 
   const acct = accountById(state.accountId);
@@ -434,7 +436,7 @@ async function openCourse(course) {
   $("#drawerTabs").innerHTML = DRAWER_TABS.map(
     ([id, label]) => `<button type="button" data-dtab="${id}">${label}</button>`
   ).join("");
-  state.drawer = { key: drawerKey(), tab: "overview" };
+  state.drawer = { key: drawerKey(), tab: "overview", taskPage: 1 };
   openDrawer();
   await showDrawerTab("overview");
 }
@@ -466,9 +468,11 @@ async function showDrawerTab(tab, force = false) {
     const box = $("#chapterList");
     if (box) box.innerHTML = `<div class="muted">正在读取任务点…</div>`;
   }
+  const taskPage = tab === "tasks" ? (state.drawer.taskPage || 1) : 0;
+  const cacheKey = tab === "tasks" ? `tasks:${taskPage}` : tab;
   const cache = drawerCacheFor(state.drawer.key);
-  if (!force && cache[tab]) {
-    paintDrawerTab(tab, cache[tab]);
+  if (!force && cache[cacheKey]) {
+    paintDrawerTab(tab, cache[cacheKey]);
     return;
   }
   if (tab !== "tasks") {
@@ -476,7 +480,7 @@ async function showDrawerTab(tab, force = false) {
   }
   try {
     const data = await api(drawerTabURL(tab, c, force));
-    cache[tab] = data;
+    cache[cacheKey] = data;
     if (state.drawer.key === drawerKey() && state.drawer.tab === tab) {
       paintDrawerTab(tab, data);
     }
@@ -514,6 +518,7 @@ function tasksShell() {
       <button id="refreshDetail" class="ghost">刷新进度</button>
     </div>
     <div id="detailSummary" class="summary"></div>
+    <div id="taskPager" class="task-pager"></div>
     <div id="chapterList" class="chapters"></div>`;
 }
 
@@ -535,7 +540,13 @@ function bindTasksShell() {
 async function reloadDrawerTab(tab, force = true) {
   if (!state.drawer.key) return;
   const cache = drawerCacheFor(state.drawer.key);
-  delete cache[tab];
+  if (tab === "tasks") {
+    for (const key of Object.keys(cache)) {
+      if (key === "tasks" || key.startsWith("tasks:")) delete cache[key];
+    }
+  } else {
+    delete cache[tab];
+  }
   await showDrawerTab(tab, force);
 }
 
@@ -553,8 +564,65 @@ function paintTasksTab(data) {
   state.chapters = data.chapters || [];
   state.courseSummary = data.courseSummary || null;
   state.taskWarning = data.warning || "";
+  state.taskPageInfo = {
+    page: Number(data.page) || 1,
+    totalPages: Number(data.totalPages) || 1,
+    totalUpstreamPages: Number(data.totalUpstreamPages) || 0,
+    pageSize: Number(data.pageSize) || 4,
+  };
+  state.drawer.taskPage = state.taskPageInfo.page;
   if (!$("#chapterList")) return; // the user switched tabs while loading
   renderDetail(data.summary || {});
+}
+
+function renderTaskPager() {
+  const box = $("#taskPager");
+  if (!box) return;
+  const info = state.taskPageInfo || {};
+  const page = Number(info.page) || 1;
+  const total = Number(info.totalPages) || 1;
+  const upstream = Number(info.totalUpstreamPages) || 0;
+  if (total <= 1) {
+    box.innerHTML = upstream
+      ? `<span class="muted">共 ${upstream} 个上游页</span>`
+      : "";
+    return;
+  }
+  box.innerHTML = `
+    <button class="tiny ghost" id="taskPrev" ${page <= 1 ? "disabled" : ""}>上一页</button>
+    <span>第 <b>${page}</b> / ${total} 页 · 每页 ${info.pageSize || 4} 个上游页（共 ${upstream || "?"} 个）</span>
+    <button class="tiny ghost" id="taskNext" ${page >= total ? "disabled" : ""}>下一页</button>`;
+  const prev = $("#taskPrev");
+  const next = $("#taskNext");
+  if (prev) prev.onclick = () => goTaskPage(page - 1);
+  if (next) next.onclick = () => goTaskPage(page + 1);
+}
+
+async function goTaskPage(page) {
+  const info = state.taskPageInfo || {};
+  const total = Number(info.totalPages) || 1;
+  if (page < 1 || page > total || page === (state.drawer.taskPage || 1)) return;
+  const c = state.course;
+  if (!c) return;
+  state.drawer.taskPage = page;
+  const cache = drawerCacheFor(state.drawer.key);
+  const cacheKey = `tasks:${page}`;
+  if (cache[cacheKey]) {
+    paintDrawerTab("tasks", cache[cacheKey]);
+    return;
+  }
+  const box = $("#chapterList");
+  if (box) box.innerHTML = `<div class="muted">正在读取任务点（第 ${page} 页）…</div>`;
+  try {
+    const data = await api(drawerTabURL("tasks", c, false));
+    cache[cacheKey] = data;
+    if (state.drawer.key === drawerKey() && state.drawer.tab === "tasks" &&
+        (state.drawer.taskPage || 1) === page) {
+      paintDrawerTab("tasks", data);
+    }
+  } catch (e) {
+    if (box) box.innerHTML = `<div class="msg bad">加载失败：${esc(e.message)}</div>`;
+  }
 }
 
 function paintOverviewTab(data) {
@@ -734,12 +802,13 @@ function renderDetail(summary) {
     ? `<div class="box"><b>${workFinished}/${workTotal}</b><span>章节测验（手动完成）</span></div>`
     : "";
   $("#detailSummary").innerHTML = `
-    <div class="box"><b>${finished}/${total}</b><span>视频 / 文档任务点</span></div>
-    <div class="box"><b>${pct}%</b><span>可刷任务完成率</span></div>
+    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档任务点</span></div>
+    <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
     ${workBox}
-    <div class="box"><b>${state.chapters.length}</b><span>含任务点章节</span></div>
+    <div class="box"><b>${state.chapters.length}</b><span>本页含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
+  renderTaskPager();
 
   const list = $("#chapterList");
   const warningNotice = state.taskWarning

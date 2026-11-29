@@ -152,7 +152,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | POST | `/api/accounts/{id}/relogin` | 强制重新登录 |
 | POST | `/api/accounts/{id}/logout` | 退出 |
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
-| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频 / 文档任务点 + 课程任务总数 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=&page=` | 视频 / 文档任务点（每页 4 个上游页）+ 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/overview?cpi=` | 课程概览（stat2 学习记录 + 待办） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works?cpi=` | 作业列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams?cpi=` | 考试列表 |
@@ -183,6 +183,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
   标签接口使用单次请求，不再为 HTML 提示页等待 2s/6s 重试。
 - 任务点有两级缓存：刷课任务用 20 秒（保证状态新鲜），右栏阅读用 4 分钟（避免重复翻页）；
   「刷新进度」会同时失效两者。
+- 右栏「任务点」按每 4 个上游 `progress/detail` 页合成一页展示，翻页时只拉这 4 页；
+  「刷完本课程任务点」后台任务仍会按顺序拉全量任务点。
 - 章节卡片按「课程 + 章节」缓存 90 秒：同一章多个视频不再重复 4–6 个请求（学习页 token + 卡片列表）。
 - 概览按 `study-data/index` 里的 `showScore` / `showSelfExam` / `showCxClass` / `haveLivePlaybackTime` /
   `isDigitalTextbook` / `v` 条件请求 12–17 个 `study-data/*` 模块（最多 6 路并行），

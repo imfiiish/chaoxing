@@ -338,11 +338,18 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		acct.client.InvalidateTasks(courseID, clazzID, cpi)
 		acct.client.InvalidateCourse(courseID, clazzID)
 	}
-	chapters, stale, err := acct.client.TaskPointsCachedForView(courseID, clazzID, cpi)
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	const upstreamPagesPerView = 4
+	taskPage, err := acct.client.TaskPointsPageCached(
+		courseID, clazzID, cpi, page, upstreamPagesPerView)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	chapters := taskPage.Chapters
 	type chapterOut struct {
 		ID           int64          `json:"id"`
 		Label        string         `json:"label"`
@@ -410,9 +417,13 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 			"finished": finished, "total": total,
 			"workFinished": workFinished, "workTotal": workTotal,
 		},
-		"courseSummary": courseSummary,
+		"courseSummary":      courseSummary,
+		"page":               taskPage.Page,
+		"pageSize":           taskPage.PerPage,
+		"totalPages":         taskPage.TotalPages,
+		"totalUpstreamPages": taskPage.TotalUpstreamPages,
 	}
-	if stale {
+	if taskPage.Stale {
 		resp["warning"] = "超星暂时限制了进度接口（风控验证），下面是上次成功读取的数据，可稍后刷新重试。"
 	}
 	writeJSON(w, 200, resp)

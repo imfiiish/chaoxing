@@ -98,6 +98,7 @@ type Client struct {
 type taskCacheEntry struct {
 	at       time.Time
 	chapters []ChapterTasks
+	page     *TaskPointPage
 }
 
 const (
@@ -997,6 +998,25 @@ func (c *Client) storeTasks(key string, chapters []ChapterTasks) {
 	c.tasksCache[key] = taskCacheEntry{at: time.Now(), chapters: chapters}
 }
 
+func (c *Client) cachedTaskPage(key string, ttl time.Duration) (*TaskPointPage, bool) {
+	c.tasksMu.Lock()
+	defer c.tasksMu.Unlock()
+	entry, ok := c.tasksCache[key]
+	if !ok || entry.page == nil || time.Since(entry.at) > ttl {
+		return nil, false
+	}
+	return entry.page, true
+}
+
+func (c *Client) storeTaskPage(key string, page *TaskPointPage) {
+	c.tasksMu.Lock()
+	defer c.tasksMu.Unlock()
+	if c.tasksCache == nil {
+		c.tasksCache = map[string]taskCacheEntry{}
+	}
+	c.tasksCache[key] = taskCacheEntry{at: time.Now(), page: page}
+}
+
 // InvalidateTasks drops the cached task list of one course so the next read
 // hits the progress API again (used by the drawer's refresh button).
 func (c *Client) InvalidateTasks(courseID, clazzID, cpi int64) {
@@ -1004,6 +1024,12 @@ func (c *Client) InvalidateTasks(courseID, clazzID, cpi int64) {
 	c.tasksMu.Lock()
 	delete(c.tasksCache, key)
 	delete(c.tasksCache, key+"|view")
+	prefix := key + "|page:"
+	for k := range c.tasksCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.tasksCache, k)
+		}
+	}
 	c.tasksMu.Unlock()
 }
 
@@ -1025,15 +1051,78 @@ func (c *Client) TaskPointsCachedForView(courseID, clazzID, cpi int64) ([]Chapte
 	return chapters, stale, err
 }
 
-// taskPoints walks the paginated progress API. Chaoxing serves an HTML
-// challenge page when it is hit too fast, so a failed page is retried with a
-// fresh stat2 token instead of restarting the whole course.
+// taskPoints walks the complete paginated progress API. Watch jobs need every
+// task point, so they still use this full read; the drawer uses
+// TaskPointsPageCached instead.
 func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
+	chapters, _, err := c.taskPointPages(courseID, clazzID, cpi, 1, 0)
+	return chapters, err
+}
+
+// TaskPointPage is one drawer page made of several upstream progress pages.
+type TaskPointPage struct {
+	Chapters           []ChapterTasks
+	Page               int
+	PerPage            int
+	TotalPages         int
+	TotalUpstreamPages int
+	Stale              bool
+}
+
+// TaskPointsPageCached fetches a drawer page that covers upstreamPerPage
+// progress/detail pages (4 by default). Results are cached briefly so paging
+// back and forth does not re-scrape the same range.
+func (c *Client) TaskPointsPageCached(courseID, clazzID, cpi int64, page, upstreamPerPage int) (*TaskPointPage, error) {
+	if page < 1 {
+		page = 1
+	}
+	if upstreamPerPage < 1 {
+		upstreamPerPage = 4
+	}
+	key := fmt.Sprintf("%d/%d/%d|page:%d:%d", courseID, clazzID, cpi, page, upstreamPerPage)
+	if entry, ok := c.cachedTaskPage(key, taskViewCacheTTL); ok {
+		return entry, nil
+	}
+	first := (page-1)*upstreamPerPage + 1
+	last := first + upstreamPerPage - 1
+	chapters, totalUpstreamPages, err := c.taskPointPages(courseID, clazzID, cpi, first, last)
+	if err != nil {
+		if entry, ok := c.cachedTaskPage(key, taskCacheStale); ok {
+			stale := *entry
+			stale.Stale = true
+			return &stale, nil
+		}
+		return nil, err
+	}
+	totalPages := (totalUpstreamPages + upstreamPerPage - 1) / upstreamPerPage
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	out := &TaskPointPage{
+		Chapters:           chapters,
+		Page:               page,
+		PerPage:            upstreamPerPage,
+		TotalPages:         totalPages,
+		TotalUpstreamPages: totalUpstreamPages,
+	}
+	c.storeTaskPage(key, out)
+	return out, nil
+}
+
+// taskPointPages walks upstream progress/detail pages [first,last]. A last of
+// 0 means "until pageInfo.totalPage". Chaoxing serves an HTML challenge page
+// when it is hit too fast, so a failed page is retried with a fresh stat2 token
+// instead of restarting the whole range.
+func (c *Client) taskPointPages(courseID, clazzID, cpi int64, first, last int) ([]ChapterTasks, int, error) {
+	if first < 1 {
+		first = 1
+	}
 	var (
-		penc    string
-		referer string
-		retries int
-		lastErr error
+		penc      string
+		referer   string
+		retries   int
+		lastErr   error
+		totalPage int
 	)
 	const maxRetries = 3
 	type progressChapter struct {
@@ -1053,16 +1142,25 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		} `json:"data"`
 	}
 	var out []ChapterTasks
-	totalPage := 1
-	for p := 1; p <= totalPage && p <= maxProgressPages; p++ {
+	for p := first; ; p++ {
+		if p > maxProgressPages {
+			break
+		}
+		if last > 0 && p > last {
+			break
+		}
+		if totalPage > 0 && p > totalPage {
+			break
+		}
 		if referer == "" {
 			ctx, err := c.StatContext(courseID, clazzID, cpi)
 			if err != nil {
 				if !errors.Is(err, ErrAntiBot) || retries >= maxRetries {
-					return nil, err
+					return nil, totalPage, err
 				}
 				retries++
 				statRetryPause(retries)
+				p--
 				continue
 			}
 			penc = ctx.JobEnc
@@ -1076,7 +1174,7 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		// Space out requests: a tight burst is what triggers the challenge page.
 		// Keep the 200-340ms jitter documented in README: a 591-task course is
 		// 37 pages, and real courses can be much larger than the old 30-page cap.
-		if p > 1 && retries == 0 {
+		if p > first && retries == 0 {
 			time.Sleep(200*time.Millisecond + time.Duration(p%3)*70*time.Millisecond)
 		}
 		var pg page
@@ -1093,13 +1191,13 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		resp, body, err := c.getAJAX(statAPI+"/task/s/progress/detail", params, referer)
 		switch {
 		case err != nil:
-			return nil, err
+			return nil, totalPage, err
 		case resp.StatusCode < 200 || resp.StatusCode >= 300:
-			return nil, &HTTPError{Code: resp.StatusCode, URL: statAPI + "/task/s/progress/detail"}
+			return nil, totalPage, &HTTPError{Code: resp.StatusCode, URL: statAPI + "/task/s/progress/detail"}
 		case looksLikeHTML(body):
 			lastErr = htmlResponseError(statAPI+"/task/s/progress/detail", body)
 			if retries >= maxRetries {
-				return nil, lastErr
+				return nil, totalPage, lastErr
 			}
 			retries++
 			referer = "" // force a fresh StatContext token on the next attempt
@@ -1109,7 +1207,7 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		}
 		zeroValue(&pg)
 		if err := DecodeJSON(body, &pg); err != nil {
-			return nil, fmt.Errorf("%s 返回非 JSON: %v; %.200s", statAPI+"/task/s/progress/detail", err, string(body))
+			return nil, totalPage, fmt.Errorf("%s 返回非 JSON: %v; %.200s", statAPI+"/task/s/progress/detail", err, string(body))
 		}
 		retries = 0
 		totalPage = pg.Data.PageInfo.TotalPage
@@ -1132,8 +1230,14 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 			}
 			out = append(out, row)
 		}
+		if p >= totalPage {
+			break
+		}
 	}
-	return out, nil
+	if totalPage < 1 {
+		totalPage = 1
+	}
+	return out, totalPage, nil
 }
 
 // maxProgressPages bounds pagination of the progress API. It must stay well
