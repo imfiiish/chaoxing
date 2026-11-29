@@ -322,6 +322,7 @@ func (c *Client) raw(method, u string, params, form url.Values, referer string) 
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	}
 	if referer != "" {
 		req.Header.Set("Referer", referer)

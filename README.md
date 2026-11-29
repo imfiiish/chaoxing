@@ -51,7 +51,7 @@ cd chaoxing
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
-| 章节测验展示 | 单独列出章节测验 / 作业，显示完成状态与得分；只展示，不自动提交 |
+| 章节测验作答 | 单独列出章节测验 / 作业，显示状态与得分；可在线读题、手动选择答案并提交判分（不猜答案） |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
 | 自动刷任务点 | 视频 + 文档：单个 / 单章 / 整门课；默认 3 路并发、可调到 6 路；后台任务、可停止 |
 | 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
@@ -143,6 +143,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频 / 文档任务点 + 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/attachments?cpi=&chapterId=` | 章节资源（调试） |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | 读取测验题目（明文/字体回退） |
+| POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"题目id":"A"}}` 提交测验 |
 | POST | `/api/accounts/{id}/jobs` | 为该账号启动刷课任务 |
 | GET | `/api/jobs` | 所有账号的任务 |
 | GET | `/api/jobs/{id}` | 单个任务 |
@@ -170,6 +172,18 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
   在该账号的课程里重新匹配，用于“所有账号一起刷”。
 - `concurrency` 默认 3，最大 8（单账号同时处理的任务数量；文档任务很快，视频按真实时长）。
 
+### 章节测验作答
+
+- 测验主页面 `doHomeWorkNew` 的题干/选项用子集字体反爬。提交时先请求
+  `selectWorkQuestionYiPiYue` 取同一份题目的明文并合并；如果拿不到明文，
+  则把页面内嵌的 `@font-face` 返回给前端用原字体渲染。
+- 提交前调用 `work/validate`（`status=3` 才可提交），再 POST
+  `addStudentWorkNewWeb`，表单里带 `answer{题目id}`、`answertype{题目id}`、
+  `answerwqbid`（所有题目 id 逗号分隔）。
+- 单选/多选会去掉空格并转大写，多选自动排序；判断、填空、简答等题型退化为文本框。
+- **不猜答案。** 需要验证码（`validate status=2`）时会明确报错。
+- 题目中的图片/公式目前只保留文字，可能显示不完整。
+
 ## 数据来源
 
 | 数据 | 接口 |
@@ -185,13 +199,17 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 | 视频 / 文档元信息 | `GET mooc1.chaoxing.com/ananas/status/{objectId}` |
 | 文档任务点完成 | `GET mooc1.chaoxing.com/mooc-ans/job/document` |
 | 视频心跳 | `GET mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}` |
+| 测验题面 / 提交参数 | `GET mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew` |
+| 测验明文题目 / 历史答案 | `GET mooc1.chaoxing.com/mooc-ans/work/selectWorkQuestionYiPiYue` |
+| 测验提交前校验 | `GET mooc1.chaoxing.com/mooc-ans/work/validate` |
+| 测验提交 | `POST mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb` |
 | 图片 | `photo.chaoxing.com`、`p.ananas.chaoxing.com`、`*.cldisk.com` |
 
 ## 当前范围
 
-已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**状态与分数展示**。
+已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**在线作答与提交**（手动选择答案）。
 
-尚未实现：章节测验 / 作业**自动提交**、讨论、签到等写操作。
+尚未实现：自动猜答案 / 题库、验证码作答、讨论、签到等写操作。
 
 接口字段备忘见 [`docs/chaoxing-api.md`](docs/chaoxing-api.md)（不含 Cookie / token）。
 
@@ -203,7 +221,8 @@ chaoxing/
 ├── accounts.go          账号中心 / 持久化 / 全局任务汇总
 ├── cx/
 │   ├── client.go        登录、课程、任务点、章节卡片、文档提交、视频心跳
-│   └── watch.go         单账号后台任务（视频 / 文档）/ 日志 / 停止
+│   ├── watch.go         单账号后台任务（视频 / 文档）/ 日志 / 停止
+│   └── work.go          章节测验读取、明文合并、答案规范化、提交
 ├── docs/
 │   └── chaoxing-api.md  任务点接口字段备忘（已脱敏）
 ├── web/                 控制台前端（embed 进二进制）

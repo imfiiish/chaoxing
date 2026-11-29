@@ -210,6 +210,60 @@ In the response HTML:
 - The three numbers are, in order: total learning resources, total task points
   and completed task points.
 
+## Chapter quiz / assignment: work flow
+
+The project supports **manual answering** of chapter quizzes; it never guesses
+answers. The flow is:
+
+```
+GET  /mooc-ans/work/doHomeWorkNew?...        -> form tokens + questions
+GET  /mooc-ans/work/selectWorkQuestionYiPiYue?... -> plain-text questions / previous answer
+GET  /mooc-ans/work/validate?...             -> {"status":3} means ready
+POST /mooc-ans/work/addStudentWorkNewWeb?... -> submit answers
+```
+
+`doHomeWorkNew` parameters:
+
+| Parameter | Source |
+| --- | --- |
+| `courseId`, `classId`, `knowledgeid`, `cpi` | Course / chapter context |
+| `workId` | `progress/detail` `workRelationId` |
+| `oldWorkId` | `mArg.attachments[].property.workid` |
+| `jobid` | `work-...` attachment job id |
+| `enc` | `mArg.attachments[].enc` |
+| `api=1`, `isphone=false`, `submit=false`, `mooc2=1`, `skipHeader=true`, `wMicroNodeId=0` | Fixed |
+
+The response form contains the real submission target and hidden fields:
+
+- `workAnswerId` / `answerId`: current attempt id.
+- `totalQuestionNum`: a token, **not** the number of questions.
+- `enc_work`: token used in the form action.
+- `answer{qid}` / `answertype{qid}`: one hidden input per question.
+- `answerwqbid`: set at submit time to all question ids, comma-separated with a
+  trailing comma.
+
+Question markup uses `.TiMu` / `.Zy_TItle` / `.Zy_ulTop`, with option letters in
+`data="A"`. The main page applies the `font-cxsecret` subset font to obfuscate
+text. `selectWorkQuestionYiPiYue` renders the same questions as plain text and
+is also the review page (previous answer, `marking_dui` / `marking_cuo`, score).
+
+Submission form (in addition to the hidden fields above):
+
+| Field | Value |
+| --- | --- |
+| `pyFlag` | empty for a real submit, `1` for temp save |
+| `answer{qid}` | e.g. `A`, `ACD`; multiple choice letters are sorted |
+| `answertype{qid}` | kept from the page (`0` single, `1` multi, ...) |
+| `answerwqbid` | `qid1,qid2,` |
+
+The POST URL also gets `ua=pc&formType=post&saveStatus=1&version=1` and must be
+sent as an AJAX form request (`X-Requested-With: XMLHttpRequest`). The JSON
+response has `status`, `msg`, `stuStatus` (`5` = below pass line, redo), `url`
+and `backUrl`.
+
+Limitations: image/formula content is reduced to text; captcha
+(`validate status=2`) is not supported; answer correctness is never guessed.
+
 ## Implementation map
 
 | Capability | Code |
@@ -219,3 +273,7 @@ In the response HTML:
 | Document task execution | `cx/watch.go` `completeDocument` |
 | Course completion rate | `cx/client.go` `StuJobInfo` + `main.go` `handleAccountCourses` |
 | Course task/resource totals | `cx/client.go` `CourseSummary` + `handleAccountVideos` |
+| Quiz/assignment fetch + plain-text merge | `cx/work.go` `FetchWork` |
+| Quiz answer normalization + submit | `cx/work.go` `SubmitWork` / `buildWorkSubmitForm` |
+| Quiz API endpoints | `main.go` `handleWorkPage` / `handleWorkSubmit` |
+| Quiz UI | `web/app.js` `openWork` / `renderWork` / `submitWork` |

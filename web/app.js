@@ -10,6 +10,8 @@ const state = {
   jobs: [],
   jobFilter: "",
   starting: false,
+  work: null,
+  workByJob: new Map(),
   pollTimer: null,
   lastRunning: false,
 };
@@ -388,6 +390,8 @@ function renderDetail(summary) {
     list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 章节测验），或需要先登录/刷新。</div>`;
     return;
   }
+  const workByJob = new Map();
+  state.workByJob = workByJob;
   list.innerHTML = endedNotice + state.chapters.map((ch) => {
     const videos = (ch.videos || []).map((v) => {
       const isDoc = v.type === "文档";
@@ -419,20 +423,22 @@ function renderDetail(summary) {
       </div>`;
     }).join("");
     const works = (ch.works || []).map((w) => {
+      workByJob.set(w.jobId, { chapterId: ch.id, task: w });
       const badge = w.finished
         ? '<span class="badge done">已完成</span>'
         : '<span class="badge pending">未完成</span>';
       const score = w.workScore
         ? ` · 得分 ${(Number(w.workScore.score) || 0).toFixed(1)}`
         : "";
-      const meta = `${w.intro ? esc(w.intro) + " · " : ""}暂不支持自动提交${score}`;
+      const meta = `${w.intro ? esc(w.intro) + " · " : ""}${w.finished ? "已完成" : "需要手动完成"}${score}`;
+      const label = w.finished ? "重做" : "作答";
       return `<div class="video">
         <div class="vname">
           <div class="t" title="${esc(w.name)}"><span class="pill">${esc(w.type || "章节测验")}</span> ${esc(w.name)}</div>
           <div class="m">${meta}</div>
         </div>
         <div class="barline"><span>${w.finished ? "已完成" : "需要手动完成"}</span></div>
-        <div class="actions">${badge} <button class="tiny ghost" disabled>暂不支持</button></div>
+        <div class="actions">${badge} <button class="tiny primary" data-work="${esc(w.jobId)}" data-chapter="${ch.id}" data-work-id="${esc(w.workRelationId || "")}">${label}</button></div>
       </div>`;
     }).join("");
     const allDone = ch.finished >= ch.total || !ch.total;
@@ -466,6 +472,157 @@ function renderDetail(summary) {
       batch: $("#allAccounts").checked,
     });
   });
+  list.querySelectorAll("[data-work]").forEach((el) => {
+    el.onclick = () => {
+      const entry = state.workByJob.get(el.dataset.work);
+      if (entry) openWork(entry.chapterId, entry.task);
+    };
+  });
+}
+
+// ------------------------------------------------------------ chapter quiz
+
+async function openWork(chapterId, w) {
+  const c = state.course;
+  if (!c) return;
+  state.work = { chapterId, task: w };
+  const dlg = $("#workDialog");
+  $("#workTitle").textContent = w.name || "章节测验";
+  $("#workMeta").textContent = "正在读取题目…";
+  $("#workBody").innerHTML = `<div class="muted">正在读取题目…</div>`;
+  $("#workMsg").textContent = "";
+  $("#workMsg").className = "msg";
+  $("#workSubmit").disabled = true;
+  $("#workHint").textContent = "";
+  if (!dlg.open) dlg.showModal();
+  try {
+    const params = new URLSearchParams({
+      cpi: String(c.cpi),
+      chapterId: String(chapterId),
+      workId: String(w.workRelationId || ""),
+    });
+    const page = await api(acctPath(state.accountId,
+      `/courses/${c.courseId}/${c.clazzId}/works/${encodeURIComponent(w.jobId)}?${params}`));
+    if (!state.work || state.work.task.jobId !== w.jobId) return;
+    renderWork(page);
+  } catch (e) {
+    $("#workMeta").textContent = "";
+    $("#workBody").innerHTML = `<div class="msg bad">读取题目失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderWork(page) {
+  $("#workTitle").textContent = page.title || "章节测验";
+  const meta = [];
+  if (page.status) meta.push(page.status);
+  if (page.questionCount) meta.push(`${page.questionCount} 题`);
+  if (page.fullScore) meta.push(`满分 ${page.fullScore}`);
+  $("#workMeta").textContent = meta.join(" · ");
+
+  if (page.needsFont && page.fontUrl) {
+    let style = document.getElementById("cxSecretFont");
+    if (!style) {
+      style = document.createElement("style");
+      style.id = "cxSecretFont";
+      document.head.appendChild(style);
+    }
+    style.textContent = `@font-face{font-family:'cxsecret';src:url(${JSON.stringify(page.fontUrl)}) format('truetype');}`;
+  }
+
+  const questions = page.questions || [];
+  if (!questions.length) {
+    $("#workBody").innerHTML = `<div class="msg bad">没有解析到题目，可能是页面结构变化或该测验已被删除。</div>`;
+    $("#workSubmit").disabled = true;
+    return;
+  }
+  $("#workBody").innerHTML = questions.map((q, idx) => {
+    const font = q.obfuscated ? "cxsecret" : "";
+    const isChoice = (q.type === 0 || q.type === 1) && (q.options || []).length > 0;
+    let opts = "";
+    if (isChoice) {
+      opts = (q.options || []).map((o) => {
+        const checked = q.answer && String(q.answer).includes(o.value) ? " checked" : "";
+        return `<label class="work-opt"><input type="${q.type === 1 ? "checkbox" : "radio"}" name="q${esc(q.id)}" value="${esc(o.value)}"${checked}>` +
+          `<span><b>${esc(o.value)}.</b> <span class="${font}">${esc(o.text)}</span></span></label>`;
+      }).join("");
+    } else {
+      opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || "")}" placeholder="请输入答案">`;
+    }
+    const prev = q.answer
+      ? `<div class="work-prev">上次答案：${esc(q.answer)}${q.correct === true ? " ✓" : q.correct === false ? " ✗" : ""}${q.score ? ` · ${q.score} 分` : ""}</div>`
+      : "";
+    const label = q.typeName || (q.type === 1 ? "多选题" : q.type === 0 ? "单选题" : "题目");
+    return `<div class="work-q" data-qid="${esc(q.id)}" data-type="${Number(q.type) || 0}">
+      <div class="work-q-head"><span class="pill">${esc(label)}</span><span class="${font}">${idx + 1}. ${esc(q.title)}</span></div>
+      <div class="work-opts">${opts}</div>
+      ${prev}
+    </div>`;
+  }).join("");
+  $("#workSubmit").disabled = false;
+  $("#workHint").textContent = "提交后服务端会立即判分；未通过可在允许次数内重做。";
+}
+
+function closeWork() {
+  const dlg = $("#workDialog");
+  if (dlg.open) dlg.close();
+  state.work = null;
+  $("#workBody").innerHTML = "";
+  $("#workMsg").textContent = "";
+}
+
+function collectWorkAnswers() {
+  const answers = {};
+  document.querySelectorAll("#workBody .work-q").forEach((box) => {
+    const qid = box.dataset.qid;
+    const type = Number(box.dataset.type) || 0;
+    if (type === 0 || type === 1) {
+      answers[qid] = [...box.querySelectorAll("input:checked")].map((el) => el.value).join("");
+    } else {
+      answers[qid] = (box.querySelector("input.work-text")?.value || "").trim();
+    }
+  });
+  return answers;
+}
+
+async function submitWork() {
+  const w = state.work;
+  const c = state.course;
+  if (!w || !c) return;
+  const answers = collectWorkAnswers();
+  if (!Object.values(answers).some((v) => v)) {
+    $("#workMsg").textContent = "请至少作答一道题。";
+    $("#workMsg").className = "msg bad";
+    return;
+  }
+  const btn = $("#workSubmit");
+  btn.disabled = true;
+  $("#workMsg").textContent = "正在提交…";
+  $("#workMsg").className = "msg";
+  try {
+    const params = new URLSearchParams({
+      cpi: String(c.cpi),
+      chapterId: String(w.chapterId),
+      workId: String(w.task.workRelationId || ""),
+    });
+    const res = await api(acctPath(state.accountId,
+      `/courses/${c.courseId}/${c.clazzId}/works/${encodeURIComponent(w.task.jobId)}/submit?${params}`), {
+      method: "POST",
+      body: JSON.stringify({ answers }),
+    });
+    let text = res.msg || "";
+    if (res.ok && res.passed) text = `提交成功，已通过。${text}`;
+    else if (res.ok) text = `已提交，但未达到及格线，可重做。${text}`;
+    else text = text || "提交失败";
+    if (res.stuStatus) text += `（stuStatus=${res.stuStatus}）`;
+    $("#workMsg").textContent = text;
+    $("#workMsg").className = "msg " + (res.ok && res.passed ? "good" : res.ok ? "" : "bad");
+    if (res.ok) await refreshDetail();
+  } catch (e) {
+    $("#workMsg").textContent = `提交失败：${e.message}`;
+    $("#workMsg").className = "msg bad";
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ------------------------------------------------------------------ jobs
@@ -688,6 +845,12 @@ function bindEvents() {
     state.chapters = [];
   };
   $("#refreshDetail").onclick = refreshDetail;
+  $("#workClose").onclick = closeWork;
+  $("#workSubmit").onclick = submitWork;
+  $("#workDialog").addEventListener("cancel", () => { state.work = null; });
+  $("#workDialog").addEventListener("click", (ev) => {
+    if (ev.target === $("#workDialog")) closeWork();
+  });
   $("#jobFilter").onchange = () => {
     state.jobFilter = $("#jobFilter").value;
     renderJobs();

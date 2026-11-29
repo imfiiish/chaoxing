@@ -45,6 +45,8 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/attachments", handleAccountAttachments)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}", handleWorkPage)
+	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit", handleWorkSubmit)
 	mux.HandleFunc("POST /api/accounts/{id}/jobs", handleAccountStartJob)
 
 	mux.HandleFunc("GET /api/jobs", handleJobs)
@@ -206,8 +208,9 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		Works        []cx.VideoTask `json:"works"`
 	}
 	var out []chapterOut
-	finished, total := 0, 0
-	workFinished, workTotal := 0, 0
+	// The progress detail API can return the same chapter more than once when
+	// its tasks span pages. Merge by chapter id instead of showing duplicates.
+	index := map[int64]int{}
 	for _, ch := range chapters {
 		var vids, works []cx.VideoTask
 		for _, t := range ch.Tasks {
@@ -217,26 +220,35 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case t.Type == "视频" || t.Type == "文档":
 				vids = append(vids, t)
-				total++
-				if t.Finished {
-					finished++
-				}
 			case isWorkTask(t):
 				works = append(works, t)
-				workTotal++
-				if t.Finished {
-					workFinished++
-				}
 			}
 		}
 		if len(vids) == 0 && len(works) == 0 {
 			continue
 		}
+		if i, ok := index[ch.ID]; ok {
+			out[i].Videos = append(out[i].Videos, vids...)
+			out[i].Works = append(out[i].Works, works...)
+			continue
+		}
+		index[ch.ID] = len(out)
 		out = append(out, chapterOut{
 			ID: ch.ID, Label: ch.Label, Name: ch.Name, CombineName: ch.CombineName,
-			Finished: countDone(vids), Total: len(vids), Videos: vids,
-			WorkFinished: countDone(works), WorkTotal: len(works), Works: works,
+			Videos: vids, Works: works,
 		})
+	}
+	finished, total := 0, 0
+	workFinished, workTotal := 0, 0
+	for i := range out {
+		out[i].Finished = countDone(out[i].Videos)
+		out[i].Total = len(out[i].Videos)
+		out[i].WorkFinished = countDone(out[i].Works)
+		out[i].WorkTotal = len(out[i].Works)
+		finished += out[i].Finished
+		total += out[i].Total
+		workFinished += out[i].WorkFinished
+		workTotal += out[i].WorkTotal
 	}
 	// Resource/task totals come from the stat2 task page; failure to load them
 	// must not hide the task-point list below.
@@ -293,6 +305,63 @@ func handleAccountAttachments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": atts, "total": len(atts)})
+}
+
+func handleWorkPage(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	courseID, _ := strconv.ParseInt(r.PathValue("courseId"), 10, 64)
+	clazzID, _ := strconv.ParseInt(r.PathValue("clazzId"), 10, 64)
+	cpi, _ := strconv.ParseInt(r.URL.Query().Get("cpi"), 10, 64)
+	chapterID, _ := strconv.ParseInt(r.URL.Query().Get("chapterId"), 10, 64)
+	workID, _ := strconv.ParseInt(r.URL.Query().Get("workId"), 10, 64)
+	jobID := r.PathValue("jobId")
+	if courseID == 0 || clazzID == 0 || cpi == 0 || chapterID == 0 || jobID == "" {
+		writeErr(w, 400, "缺少测验参数")
+		return
+	}
+	page, err := acct.client.FetchWork(courseID, clazzID, cpi, chapterID, jobID, workID)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, page)
+}
+
+func handleWorkSubmit(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	courseID, _ := strconv.ParseInt(r.PathValue("courseId"), 10, 64)
+	clazzID, _ := strconv.ParseInt(r.PathValue("clazzId"), 10, 64)
+	cpi, _ := strconv.ParseInt(r.URL.Query().Get("cpi"), 10, 64)
+	chapterID, _ := strconv.ParseInt(r.URL.Query().Get("chapterId"), 10, 64)
+	workID, _ := strconv.ParseInt(r.URL.Query().Get("workId"), 10, 64)
+	jobID := r.PathValue("jobId")
+	if courseID == 0 || clazzID == 0 || cpi == 0 || chapterID == 0 || jobID == "" {
+		writeErr(w, 400, "缺少测验参数")
+		return
+	}
+	var req struct {
+		Answers map[string]string `json:"answers"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if len(req.Answers) == 0 {
+		writeErr(w, 400, "没有作答内容")
+		return
+	}
+	result, err := acct.client.SubmitWork(courseID, clazzID, cpi, chapterID, jobID, workID, req.Answers)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, result)
 }
 
 func handleJobs(w http.ResponseWriter, r *http.Request) {

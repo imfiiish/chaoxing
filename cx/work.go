@@ -1,0 +1,625 @@
+package cx
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// WorkOption is one choice in a chapter quiz/assignment.
+type WorkOption struct {
+	Value string `json:"value"`
+	Text  string `json:"text"`
+}
+
+// WorkQuestion is one parsed question from a chapter quiz/assignment page.
+// Only single-choice and multiple-choice questions are auto-normalized; other
+// types fall back to a free-text input.
+type WorkQuestion struct {
+	ID            string       `json:"id"`
+	Number        int          `json:"number,omitempty"`
+	Type          int          `json:"type"`
+	TypeName      string       `json:"typeName,omitempty"`
+	Title         string       `json:"title"`
+	Options       []WorkOption `json:"options,omitempty"`
+	Answer        string       `json:"answer,omitempty"`
+	Correct       *bool        `json:"correct,omitempty"`
+	Score         float64      `json:"score,omitempty"`
+	CorrectAnswer string       `json:"correctAnswer,omitempty"`
+	Obfuscated    bool         `json:"obfuscated,omitempty"`
+}
+
+// WorkPage is a parsed chapter quiz/assignment ready to be rendered and
+// submitted. Fields/SubmitURL/Referer are server-side state and never exposed
+// to the browser.
+type WorkPage struct {
+	JobID         string         `json:"jobId"`
+	WorkID        int64          `json:"workId"`
+	ChapterID     int64          `json:"chapterId"`
+	Title         string         `json:"title"`
+	Status        string         `json:"status,omitempty"`
+	QuestionCount int            `json:"questionCount"`
+	FullScore     float64        `json:"fullScore"`
+	Questions     []WorkQuestion `json:"questions"`
+	FontURL       string         `json:"fontUrl,omitempty"`
+	NeedsFont     bool           `json:"needsFont"`
+
+	Fields    map[string]string `json:"-"`
+	SubmitURL string            `json:"-"`
+	Referer   string            `json:"-"`
+}
+
+// WorkSubmitResult is the server response after submitting a quiz.
+type WorkSubmitResult struct {
+	OK        bool    `json:"ok"`
+	Passed    bool    `json:"passed"`
+	StuStatus int     `json:"stuStatus"`
+	Score     float64 `json:"score,omitempty"`
+	Msg       string  `json:"msg"`
+	URL       string  `json:"url,omitempty"`
+	BackURL   string  `json:"backUrl,omitempty"`
+}
+
+var (
+	workInputRe       = regexp.MustCompile(`(?is)<input\b[^>]*>`)
+	workAttrRe        = regexp.MustCompile(`(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"`)
+	workFormRe        = regexp.MustCompile(`(?is)<form\b[^>]*action="([^"]*addStudentWorkNew[^"]*)"`)
+	workAnswerNameRe  = regexp.MustCompile(`name="answer(\d+)"`)
+	workQuestionIDRe  = regexp.MustCompile(`id="question(\d+)"`)
+	workNextQRe       = regexp.MustCompile(`id="question\d+"`)
+	workOptionLiRe    = regexp.MustCompile(`(?is)<li\b[^>]*qid="\d+"[^>]*>.*?</li>`)
+	workReviewLiRe    = regexp.MustCompile(`(?is)<li\b[^>]*>.*?</li>`)
+	workOptionDataRe  = regexp.MustCompile(`<span[^>]*data="([A-Z])"[^>]*>`)
+	workOptionTextRe  = regexp.MustCompile(`(?is)<a\b[^>]*class="[^"]*\bafter\b[^"]*"[^>]*>(.*?)</a>`)
+	workReviewKeyRe   = regexp.MustCompile(`<i[^>]*>\s*([A-Z])[、.．]?\s*</i>`)
+	workReviewTextRe  = regexp.MustCompile(`(?is)<a\b[^>]*>(.*?)</a>`)
+	workTypeLabelRe   = regexp.MustCompile(`(?s)<span class="newZy_TItle">【(.*?)】</span>`)
+	workTitleDivRe    = regexp.MustCompile(`(?s)<div[^>]*class="[^"]*(?:fontLabel|qtContent)[^"]*"[^>]*>(.*?)</div>`)
+	workAnyDivRe      = regexp.MustCompile(`(?s)<div[^>]*class="[^"]*Zy_TItle[^"]*"[^>]*>(.*?)</div>`)
+	workNumberRe      = regexp.MustCompile(`(?s)<i[^>]*class="[^"]*\bfl\b[^"]*"[^>]*>\s*(\d+)\s*</i>`)
+	workCountRe       = regexp.MustCompile(`题量[:：]\s*(\d+)`)
+	workScoreRe       = regexp.MustCompile(`满分[:：]\s*([0-9.]+)`)
+	workScoreNumRe    = regexp.MustCompile(`class="scoreNum">\s*([0-9.]+)\s*<`)
+	workMyAnswerRe    = regexp.MustCompile(`(?s)<div[^>]*class="[^"]*answerCon[^"]*"[^>]*>(.*?)</div>`)
+	workCorrectAnsRe  = regexp.MustCompile(`(?s)<div class="[^"]*correctAnswer[^"]*"[^>]*>.*?<div class="[^"]*answerCon[^"]*"[^>]*>(.*?)</div>`)
+	workCorrectAns2Re = regexp.MustCompile(`(?s)<div class="[^"]*correctAnswerBx[^"]*"[^>]*>(.*?)</div>`)
+	workFontRe        = regexp.MustCompile(`(?s)@font-face\s*\{[^}]*font-family:\s*['"]font-cxsecret['"][^}]*src:\s*url\(\s*['"]([^'"]+)['"]\s*\)`)
+	workFontNoQuoteRe = regexp.MustCompile(`(?s)@font-face\s*\{[^}]*font-family:\s*['"]font-cxsecret['"][^}]*src:\s*url\(\s*(data:[^)\s]+)\s*\)`)
+	workTitleRe       = regexp.MustCompile(`(?s)class="ceyan_name"[^>]*>\s*<h3>(.*?)</h3>`)
+	workStatusRe      = regexp.MustCompile(`(?s)class="fr testTit_status"[^>]*>(.*?)</div>`)
+	workTagRe         = regexp.MustCompile(`(?s)<[^>]*>`)
+)
+
+// FetchWork loads a chapter quiz, parses its questions and (when possible)
+// merges the plain-text version from the review page. The review page is what
+// makes the questions readable: the main work page uses a subset font to
+// obfuscate text.
+func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string, workID int64) (*WorkPage, error) {
+	if jobID == "" {
+		return nil, errors.New("缺少测验 jobid")
+	}
+	atts, err := c.ChapterAttachments(courseID, clazzID, cpi, chapterID)
+	if err != nil {
+		return nil, err
+	}
+	var att *Attachment
+	for i := range atts {
+		if atts[i].JobID == jobID {
+			att = &atts[i]
+			break
+		}
+	}
+	if att == nil {
+		return nil, errors.New("未找到该章节测验")
+	}
+	oldWorkID := strOf(att.Property["workid"])
+	if oldWorkID == "" {
+		oldWorkID = strings.TrimPrefix(jobID, "work-")
+	}
+	if workID == 0 {
+		workID = c.lookupWorkRelationID(courseID, clazzID, cpi, jobID)
+	}
+	if workID == 0 {
+		return nil, errors.New("缺少测验 workId")
+	}
+
+	params := url.Values{
+		"courseId":     {i64(courseID)},
+		"workId":       {i64(workID)},
+		"api":          {"1"},
+		"knowledgeid":  {i64(chapterID)},
+		"classId":      {i64(clazzID)},
+		"oldWorkId":    {oldWorkID},
+		"jobid":        {jobID},
+		"type":         {""},
+		"isphone":      {"false"},
+		"submit":       {"false"},
+		"enc":          {att.Enc},
+		"cpi":          {i64(cpi)},
+		"mooc2":        {"1"},
+		"skipHeader":   {"true"},
+		"originJobId":  {jobID},
+		"fromType":     {""},
+		"wMicroNodeId": {"0"},
+	}
+	doURL := mooc1 + "/mooc-ans/work/doHomeWorkNew"
+	referer := "https://mooc1.chaoxing.com/ananas/modules/work/index.html"
+	_, body, err := c.get(doURL, params, referer)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(string(body), "此作业已被老师删除") {
+		return nil, errors.New("该测验已被老师删除")
+	}
+	page := parseWorkPage(body)
+	page.JobID = jobID
+	page.WorkID = workID
+	page.ChapterID = chapterID
+	page.Referer = doURL + "?" + params.Encode()
+
+	// The review page renders the same questions as plain text and may expose
+	// previous answers/scores. It is optional: fall back to the work page.
+	if answerID := page.Fields["workAnswerId"]; answerID != "" {
+		reviewParams := cloneValues(params)
+		reviewParams.Set("workAnswerId", answerID)
+		reviewURL := mooc1 + "/mooc-ans/work/selectWorkQuestionYiPiYue"
+		if _, review, rerr := c.get(reviewURL, reviewParams, page.Referer); rerr == nil {
+			mergeWorkReview(page, review)
+		}
+	}
+	if !page.NeedsFont {
+		page.FontURL = ""
+	}
+	return page, nil
+}
+
+func (c *Client) lookupWorkRelationID(courseID, clazzID, cpi int64, jobID string) int64 {
+	tasks, err := c.TaskPoints(courseID, clazzID, cpi)
+	if err != nil {
+		return 0
+	}
+	for _, ch := range tasks {
+		for _, t := range ch.Tasks {
+			if t.JobID == jobID {
+				return t.WorkRelationID
+			}
+		}
+	}
+	return 0
+}
+
+func cloneValues(v url.Values) url.Values {
+	out := url.Values{}
+	for k, vals := range v {
+		out[k] = append([]string(nil), vals...)
+	}
+	return out
+}
+
+func parseWorkPage(body []byte) *WorkPage {
+	s := string(body)
+	fields, action := parseWorkForm(s)
+	page := &WorkPage{
+		Title:     stripWorkText(workMeta(s, workTitleRe)),
+		Status:    stripWorkText(workMeta(s, workStatusRe)),
+		Fields:    fields,
+		SubmitURL: action,
+		FontURL:   workFontURL(s),
+	}
+	if m := workCountRe.FindStringSubmatch(s); len(m) > 1 {
+		page.QuestionCount, _ = strconv.Atoi(m[1])
+	}
+	if m := workScoreRe.FindStringSubmatch(s); len(m) > 1 {
+		page.FullScore, _ = strconv.ParseFloat(m[1], 64)
+	}
+	page.Questions = parseWorkQuestions(s, fields)
+	if page.Title == "" {
+		page.Title = "章节测验"
+	}
+	return page
+}
+
+func parseWorkForm(s string) (map[string]string, string) {
+	fields := map[string]string{}
+	for _, tag := range workInputRe.FindAllString(s, -1) {
+		a := workAttrs(tag)
+		if !strings.EqualFold(a["type"], "hidden") || a["name"] == "" {
+			continue
+		}
+		fields[a["name"]] = a["value"]
+	}
+	action := ""
+	if m := workFormRe.FindStringSubmatch(s); len(m) > 1 {
+		action = html.UnescapeString(m[1])
+	}
+	return fields, action
+}
+
+func workAttrs(tag string) map[string]string {
+	out := map[string]string{}
+	for _, m := range workAttrRe.FindAllStringSubmatch(tag, -1) {
+		out[strings.ToLower(m[1])] = html.UnescapeString(m[2])
+	}
+	return out
+}
+
+func parseWorkQuestions(s string, fields map[string]string) []WorkQuestion {
+	var out []WorkQuestion
+	seen := map[string]bool{}
+	for _, m := range workAnswerNameRe.FindAllStringSubmatch(s, -1) {
+		qid := m[1]
+		if seen[qid] {
+			continue
+		}
+		seen[qid] = true
+		block := workQuestionBlock(s, qid)
+		q := WorkQuestion{
+			ID:         qid,
+			Type:       atoiDefault(fields["answertype"+qid], -1),
+			Obfuscated: true,
+		}
+		q.TypeName, q.Title = workQuestionTitle(block)
+		if q.TypeName == "" {
+			q.TypeName = workTypeName(q.Type)
+		}
+		if n := workNumberRe.FindStringSubmatch(block); len(n) > 1 {
+			q.Number, _ = strconv.Atoi(n[1])
+		}
+		q.Options = workFormOptions(block)
+		out = append(out, q)
+	}
+	return out
+}
+
+func workQuestionBlock(s, qid string) string {
+	marker := `id="question` + qid + `"`
+	i := strings.Index(s, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := s[i:]
+	offset := len(marker)
+	if loc := workNextQRe.FindStringIndex(rest[offset:]); loc != nil {
+		return rest[:offset+loc[0]]
+	}
+	return rest
+}
+
+func workQuestionTitle(block string) (string, string) {
+	typeName := ""
+	if m := workTypeLabelRe.FindStringSubmatch(block); len(m) > 1 {
+		typeName = stripWorkText(m[1])
+	}
+	raw := ""
+	for _, re := range []*regexp.Regexp{workTitleDivRe, workAnyDivRe} {
+		if m := re.FindStringSubmatch(block); len(m) > 1 {
+			raw = m[1]
+			break
+		}
+	}
+	title := stripWorkText(raw)
+	if typeName != "" {
+		title = strings.TrimSpace(strings.TrimPrefix(title, "【"+typeName+"】"))
+	}
+	return typeName, title
+}
+
+func workFormOptions(block string) []WorkOption {
+	var out []WorkOption
+	for _, li := range workOptionLiRe.FindAllString(block, -1) {
+		vm := workOptionDataRe.FindStringSubmatch(li)
+		if len(vm) < 2 {
+			continue
+		}
+		text := ""
+		if tm := workOptionTextRe.FindStringSubmatch(li); len(tm) > 1 {
+			text = stripWorkText(tm[1])
+		}
+		out = append(out, WorkOption{Value: vm[1], Text: text})
+	}
+	return out
+}
+
+func mergeWorkReview(page *WorkPage, body []byte) {
+	review := parseWorkReview(string(body))
+	for i := range page.Questions {
+		q := &page.Questions[i]
+		r, ok := review[q.ID]
+		if !ok {
+			continue
+		}
+		if r.Title != "" {
+			q.Title = r.Title
+			q.Obfuscated = false
+		}
+		if len(r.Options) > 0 {
+			q.Options = r.Options
+			q.Obfuscated = false
+		}
+		if q.TypeName == "" {
+			q.TypeName = r.TypeName
+		}
+		q.Answer = r.Answer
+		q.Correct = r.Correct
+		q.Score = r.Score
+		q.CorrectAnswer = r.CorrectAnswer
+	}
+	page.NeedsFont = false
+	for _, q := range page.Questions {
+		if q.Obfuscated {
+			page.NeedsFont = true
+			break
+		}
+	}
+}
+
+func parseWorkReview(s string) map[string]WorkQuestion {
+	out := map[string]WorkQuestion{}
+	for _, m := range workQuestionIDRe.FindAllStringSubmatch(s, -1) {
+		qid := m[1]
+		if _, ok := out[qid]; ok {
+			continue
+		}
+		block := workQuestionBlock(s, qid)
+		q := WorkQuestion{ID: qid}
+		q.TypeName, q.Title = workQuestionTitle(block)
+		q.Options = workReviewOptions(block)
+		q.Answer, q.Correct, q.Score, q.CorrectAnswer = workReviewAnswer(block)
+		out[qid] = q
+	}
+	return out
+}
+
+func workReviewOptions(block string) []WorkOption {
+	var out []WorkOption
+	for _, li := range workReviewLiRe.FindAllString(block, -1) {
+		vm := workReviewKeyRe.FindStringSubmatch(li)
+		if len(vm) < 2 {
+			continue
+		}
+		text := ""
+		if tm := workReviewTextRe.FindStringSubmatch(li); len(tm) > 1 {
+			text = stripWorkText(tm[1])
+		}
+		out = append(out, WorkOption{Value: vm[1], Text: text})
+	}
+	return out
+}
+
+func workReviewAnswer(block string) (string, *bool, float64, string) {
+	i := strings.Index(block, "newAnswerBx")
+	if i < 0 {
+		return "", nil, 0, ""
+	}
+	ansBlock := block[i:]
+	if j := strings.Index(ansBlock, "<!--新的答案结束-->"); j > 0 {
+		ansBlock = ansBlock[:j]
+	}
+	answer := ""
+	myPart := ansBlock
+	if j := strings.Index(myPart, "myAnswer"); j >= 0 {
+		myPart = myPart[j:]
+	}
+	if m := workMyAnswerRe.FindStringSubmatch(myPart); len(m) > 1 {
+		answer = stripWorkText(m[1])
+	}
+	var correct *bool
+	switch {
+	case strings.Contains(ansBlock, "marking_dui"):
+		v := true
+		correct = &v
+	case strings.Contains(ansBlock, "marking_cuo"), strings.Contains(ansBlock, "marking_bandui"):
+		v := false
+		correct = &v
+	}
+	score := 0.0
+	if m := workScoreNumRe.FindStringSubmatch(ansBlock); len(m) > 1 {
+		score, _ = strconv.ParseFloat(m[1], 64)
+	}
+	right := ""
+	for _, re := range []*regexp.Regexp{workCorrectAnsRe, workCorrectAns2Re} {
+		if m := re.FindStringSubmatch(ansBlock); len(m) > 1 {
+			right = stripWorkText(m[1])
+			break
+		}
+	}
+	return answer, correct, score, right
+}
+
+func workMeta(s string, re *regexp.Regexp) string {
+	if m := re.FindStringSubmatch(s); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+func workFontURL(s string) string {
+	if m := workFontRe.FindStringSubmatch(s); len(m) > 1 {
+		return html.UnescapeString(m[1])
+	}
+	if m := workFontNoQuoteRe.FindStringSubmatch(s); len(m) > 1 {
+		return html.UnescapeString(m[1])
+	}
+	return ""
+}
+
+func stripWorkText(s string) string {
+	s = workTagRe.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\u00a0", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func workTypeName(t int) string {
+	switch t {
+	case 0:
+		return "单选题"
+	case 1:
+		return "多选题"
+	case 2:
+		return "填空题"
+	case 3:
+		return "判断题"
+	case 4, 5, 6, 7, 8, 18, 26:
+		return "主观题"
+	}
+	return "题目"
+}
+
+func atoiDefault(s string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+		return n
+	}
+	return def
+}
+
+// SubmitWork re-fetches the quiz (to get fresh tokens), validates the session,
+// then posts all answers to addStudentWorkNewWeb.
+func (c *Client) SubmitWork(courseID, clazzID, cpi, chapterID int64, jobID string, workID int64, answers map[string]string) (*WorkSubmitResult, error) {
+	page, err := c.FetchWork(courseID, clazzID, cpi, chapterID, jobID, workID)
+	if err != nil {
+		return nil, err
+	}
+	if page.SubmitURL == "" {
+		return nil, errors.New("未找到测验提交地址，可能页面结构已变化")
+	}
+	if len(page.Questions) == 0 {
+		return nil, errors.New("未解析到题目，可能页面结构已变化")
+	}
+	if err := c.workValidate(page); err != nil {
+		return nil, err
+	}
+
+	form := buildWorkSubmitForm(page, answers)
+	_, body, err := c.post(workSubmitURL(page), nil, form, page.Referer)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Status    any    `json:"status"`
+		Msg       string `json:"msg"`
+		StuStatus any    `json:"stuStatus"`
+		URL       string `json:"url"`
+		BackURL   string `json:"backUrl"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("测验提交返回异常: %.200s", string(body))
+	}
+	stuStatus := int(int64Of(payload.StuStatus))
+	res := &WorkSubmitResult{
+		OK:        boolOf(payload.Status),
+		StuStatus: stuStatus,
+		Msg:       payload.Msg,
+		URL:       payload.URL,
+		BackURL:   payload.BackURL,
+	}
+	// The web page treats anything except stuStatus=5 as a normal submission;
+	// 5 means "below the pass line, redo".
+	res.Passed = res.OK && stuStatus != 5
+	if !res.OK && res.Msg == "" {
+		res.Msg = "提交失败"
+	}
+	return res, nil
+}
+
+// workSubmitURL joins the form action (which already carries its own query)
+// with the AJAX parameters. Passing params to c.post would add a second "?".
+func workSubmitURL(page *WorkPage) string {
+	action := page.SubmitURL
+	var u string
+	switch {
+	case strings.HasPrefix(action, "http://"), strings.HasPrefix(action, "https://"):
+		u = action
+	case strings.HasPrefix(action, "/"):
+		u = mooc1 + action
+	default:
+		u = mooc1 + "/mooc-ans/work/" + action
+	}
+	params := url.Values{"ua": {"pc"}, "formType": {"post"}, "saveStatus": {"1"}, "version": {"1"}}
+	sep := "?"
+	if strings.Contains(u, "?") {
+		sep = "&"
+	}
+	return u + sep + params.Encode()
+}
+
+func buildWorkSubmitForm(page *WorkPage, answers map[string]string) url.Values {
+	form := url.Values{}
+	for k, v := range page.Fields {
+		form.Set(k, v)
+	}
+	form.Set("pyFlag", "")
+	var qids []string
+	for _, q := range page.Questions {
+		qids = append(qids, q.ID)
+		answer := ""
+		if v, ok := answers[q.ID]; ok {
+			answer = normalizeWorkAnswer(q, v)
+		}
+		form.Set("answer"+q.ID, answer)
+	}
+	form.Set("answerwqbid", strings.Join(qids, ",")+",")
+	return form
+}
+
+func normalizeWorkAnswer(q WorkQuestion, answer string) string {
+	answer = strings.TrimSpace(answer)
+	if q.Type != 0 && q.Type != 1 {
+		return answer
+	}
+	answer = strings.ToUpper(answer)
+	var letters []rune
+	for _, r := range answer {
+		if r >= 'A' && r <= 'Z' {
+			letters = append(letters, r)
+		}
+	}
+	if q.Type == 0 && len(letters) > 1 {
+		letters = letters[:1]
+	}
+	if q.Type == 1 {
+		sort.Slice(letters, func(i, j int) bool { return letters[i] < letters[j] })
+	}
+	return string(letters)
+}
+
+func (c *Client) workValidate(page *WorkPage) error {
+	params := url.Values{
+		"classId":     {page.Fields["classId"]},
+		"courseId":    {page.Fields["courseId"]},
+		"knowledgeId": {page.Fields["knowledgeid"]},
+		"cpi":         {page.Fields["cpi"]},
+		"_":           {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+	}
+	_, body, err := c.get(mooc1+"/mooc-ans/work/validate", params, page.Referer)
+	if err != nil {
+		return err
+	}
+	var payload struct {
+		Status any    `json:"status"`
+		Enc    string `json:"enc"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return fmt.Errorf("测验校验返回异常: %.200s", string(body))
+	}
+	switch int64Of(payload.Status) {
+	case 1:
+		return errors.New("账号异常，请重新登录")
+	case 2:
+		return errors.New("该测验需要验证码，暂不支持自动提交")
+	case 3:
+		if payload.Enc != "" {
+			page.Fields["enc"] = payload.Enc
+		}
+		return nil
+	default:
+		return fmt.Errorf("测验校验失败（status=%v）", payload.Status)
+	}
+}
