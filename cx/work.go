@@ -619,9 +619,13 @@ func (c *Client) SubmitWork(courseID, clazzID, cpi, chapterID int64, jobID strin
 	}
 
 	form := buildWorkSubmitForm(page, answers)
-	_, body, err := c.post(workSubmitURL(page), nil, form, page.Referer)
+	u := workSubmitURL(page)
+	_, body, err := c.post(u, nil, form, page.Referer)
 	if err != nil {
 		return nil, err
+	}
+	if looksLikeHTML(body) {
+		return nil, htmlResponseError(u, body)
 	}
 	var payload struct {
 		Status    any    `json:"status"`
@@ -722,6 +726,9 @@ func (c *Client) workValidate(page *WorkPage) error {
 	_, body, err := c.get(mooc1+"/mooc-ans/work/validate", params, page.Referer)
 	if err != nil {
 		return err
+	}
+	if looksLikeHTML(body) {
+		return htmlResponseError(mooc1+"/mooc-ans/work/validate", body)
 	}
 	var payload struct {
 		Status any    `json:"status"`

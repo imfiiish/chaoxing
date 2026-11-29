@@ -18,11 +18,14 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	stdhtml "html"
 )
 
 const (
@@ -379,17 +382,63 @@ func (c *Client) request(method, u string, params, form url.Values, referer stri
 }
 
 func (c *Client) getJSON(u string, params url.Values, referer string, out any) error {
-	resp, body, err := c.get(u, params, referer)
-	if err != nil {
-		return err
+	backoff := [...]time.Duration{0, 2 * time.Second, 6 * time.Second}
+	var lastErr error
+	for attempt := 0; attempt < len(backoff); attempt++ {
+		if backoff[attempt] > 0 {
+			time.Sleep(backoff[attempt])
+		}
+		resp, body, err := c.get(u, params, referer)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return &HTTPError{Code: resp.StatusCode, URL: u}
+		}
+		if looksLikeHTML(body) {
+			lastErr = htmlResponseError(u, body)
+			continue
+		}
+		zeroValue(out)
+		if err := DecodeJSON(body, out); err != nil {
+			return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
+		}
+		return nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HTTPError{Code: resp.StatusCode, URL: u}
+	return lastErr
+}
+
+func looksLikeHTML(data []byte) bool {
+	s := strings.TrimPrefix(strings.TrimSpace(string(data)), "\ufeff")
+	if s == "" {
+		return false
 	}
-	if err := DecodeJSON(body, out); err != nil {
-		return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
+	if s[0] == '<' {
+		return true
 	}
-	return nil
+	lower := strings.ToLower(s[:min(len(s), 32)])
+	return strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html")
+}
+
+func htmlResponseError(u string, body []byte) error {
+	hint := ""
+	if m := regexp.MustCompile(`(?is)<title>(.*?)</title>`).FindStringSubmatch(string(body)); len(m) > 1 {
+		hint = strings.Join(strings.Fields(stdhtml.UnescapeString(m[1])), " ")
+	}
+	if hint == "" {
+		hint = "HTML 页面"
+	}
+	return fmt.Errorf("%s 返回 HTML 页面（可能触发风控或需要验证，请稍后重试）: %s", u, hint)
+}
+
+func zeroValue(out any) {
+	if out == nil {
+		return
+	}
+	v := reflect.ValueOf(out)
+	if v.Kind() == reflect.Ptr && !v.IsNil() {
+		v.Elem().Set(reflect.Zero(v.Elem().Type()))
+	}
 }
 
 func (c *Client) postJSON(u string, params, form url.Values, referer string, out any) error {
@@ -747,6 +796,11 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 	var out []ChapterTasks
 	totalPage := 1
 	for p := 1; p <= totalPage && p <= 30; p++ {
+		// Space out paginated requests a little; Chaoxing starts serving an
+		// HTML challenge page when progress/detail is hit in a tight burst.
+		if p > 1 {
+			time.Sleep(200 * time.Millisecond)
+		}
 		var pg page
 		params := url.Values{
 			"clazzid":  {i64(clazzID)},

@@ -2,6 +2,7 @@ package cx
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -125,5 +126,24 @@ func TestTaskSummaryParsing(t *testing.T) {
 	e := taskEncRe.FindStringSubmatch(html)
 	if len(e) != 2 || e[1] != "02971bfc1779b1e974b3ae5d811fd4dc" {
 		t.Fatalf("enc match = %#v", e)
+	}
+}
+
+func TestLooksLikeHTML(t *testing.T) {
+	if !looksLikeHTML([]byte("\n<!DOCTYPE html><html><body>x</body></html>")) {
+		t.Fatal("doctype page should be detected")
+	}
+	if !looksLikeHTML([]byte("  <html><body>x</body></html>")) {
+		t.Fatal("html page should be detected")
+	}
+	if looksLikeHTML([]byte(`{"data":{"pageInfo":{}}}`)) {
+		t.Fatal("json should not be detected as html")
+	}
+}
+
+func TestHTMLResponseError(t *testing.T) {
+	err := htmlResponseError("https://example.test/api", []byte(`<html><head><title>安全验证</title></head></html>`))
+	if err == nil || !strings.Contains(err.Error(), "安全验证") || !strings.Contains(err.Error(), "HTML 页面") {
+		t.Fatalf("error = %v", err)
 	}
 }
