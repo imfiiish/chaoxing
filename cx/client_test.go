@@ -1,6 +1,9 @@
 package cx
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestNormalizeDocumentAttachment(t *testing.T) {
 	raw := map[string]any{
@@ -40,6 +43,70 @@ func TestNormalizeDocumentAttachment(t *testing.T) {
 	}
 	if att.Card != 2 {
 		t.Fatalf("card = %d", att.Card)
+	}
+}
+
+func TestNormalizeVideoFastForward(t *testing.T) {
+	raw := map[string]any{
+		"type":     "video",
+		"jobid":    "1726625726815577",
+		"objectId": "87f39157f14ae05e54700a30b2cf69e8",
+		"property": map[string]any{
+			"name":        "压花艺术的定义及特点.mp4",
+			"objectid":    "87f39157f14ae05e54700a30b2cf69e8",
+			"fastforward": "false",
+		},
+	}
+	if att := normalizeAttachment(raw, 0); att.FastForward {
+		t.Fatal("fastforward=false should disable instant-complete attempt")
+	}
+
+	// Missing flag keeps the previous optimistic behavior.
+	delete(raw["property"].(map[string]any), "fastforward")
+	if att := normalizeAttachment(raw, 0); !att.FastForward {
+		t.Fatal("missing fastforward flag should default to true")
+	}
+}
+
+func TestProgressTaskWorkFields(t *testing.T) {
+	raw := `{
+		"no": "任务点7",
+		"type": "章节测验",
+		"status": "未完成",
+		"status0": -1,
+		"intro": "2题",
+		"chapterId": 1110722621,
+		"jobId": "work-14fac1d707224a7ba6d6db4d8e79fcc8",
+		"workRelationId": 51935037,
+		"workLibraryId": "165f93e73fa6415ebf7d2f52b017d6a4",
+		"workScore": {"score": 0.0, "status": 0, "allowScore": 1},
+		"name": "随堂测试"
+	}`
+	var p progressTask
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	item := p.videoTask(999)
+	if item.Type != "章节测验" {
+		t.Fatalf("type = %q", item.Type)
+	}
+	if item.JobID != "work-14fac1d707224a7ba6d6db4d8e79fcc8" {
+		t.Fatalf("jobId = %q", item.JobID)
+	}
+	if item.WorkRelationID != 51935037 {
+		t.Fatalf("workRelationId = %d", item.WorkRelationID)
+	}
+	if item.WorkLibraryID != "165f93e73fa6415ebf7d2f52b017d6a4" {
+		t.Fatalf("workLibraryId = %q", item.WorkLibraryID)
+	}
+	if item.WorkScore == nil || item.WorkScore.AllowScore != 1 {
+		t.Fatalf("workScore = %#v", item.WorkScore)
+	}
+	if item.ChapterID != 1110722621 {
+		t.Fatalf("chapterId = %d", item.ChapterID)
+	}
+	if item.Finished {
+		t.Fatal("incomplete quiz should not be finished")
 	}
 }
 

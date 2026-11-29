@@ -558,19 +558,30 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 // bar's width in pixels (capped at this value), not a percentage.
 const taskBarWidthPx = 565.0
 
+// WorkScore is the quiz/assignment score block returned for chapter quizzes.
+// The project only displays it; it never submits work answers.
+type WorkScore struct {
+	Score      float64 `json:"score"`
+	Status     int     `json:"status"`
+	AllowScore int     `json:"allowScore"`
+}
+
 type VideoTask struct {
-	Name          string  `json:"name"`
-	Type          string  `json:"type"`
-	Status        string  `json:"status"`
-	Status0       *int    `json:"status0"`
-	Finished      bool    `json:"finished"`
-	Intro         string  `json:"intro"`
-	CompleteTime  string  `json:"completeTime"`
-	WatchTime     int64   `json:"watchTime"`     // milliseconds
-	WatchTimeText string  `json:"watchTimeText"` // e.g. "1.0分钟"
-	Progress      float64 `json:"progress"`      // covered percentage (0-100)
-	ChapterID     int64   `json:"chapterId"`
-	JobID         string  `json:"jobId"`
+	Name           string     `json:"name"`
+	Type           string     `json:"type"`
+	Status         string     `json:"status"`
+	Status0        *int       `json:"status0"`
+	Finished       bool       `json:"finished"`
+	Intro          string     `json:"intro"`
+	CompleteTime   string     `json:"completeTime"`
+	WatchTime      int64      `json:"watchTime"`     // milliseconds
+	WatchTimeText  string     `json:"watchTimeText"` // e.g. "1.0分钟"
+	Progress       float64    `json:"progress"`      // covered percentage (0-100)
+	ChapterID      int64      `json:"chapterId"`
+	JobID          string     `json:"jobId"`
+	WorkRelationID int64      `json:"workRelationId,omitempty"`
+	WorkLibraryID  string     `json:"workLibraryId,omitempty"`
+	WorkScore      *WorkScore `json:"workScore,omitempty"`
 }
 
 type ChapterTasks struct {
@@ -626,6 +637,69 @@ func (c *Client) taskSummary(courseID, clazzID, cpi int64, ctx *StatContext) (*C
 	return out, nil
 }
 
+// progressTask mirrors one item in data.results[].list[] of the task progress
+// detail API. Video/document and chapter-quiz ("work") fields share the struct.
+type progressTask struct {
+	Name           string     `json:"name"`
+	Type           string     `json:"type"`
+	Status         string     `json:"status"`
+	Status0        *int       `json:"status0"`
+	Intro          string     `json:"intro"`
+	CompleteTime   string     `json:"completeTime"`
+	ChapterID      int64      `json:"chapterId"`
+	JobID          any        `json:"jobId"`
+	WorkRelationID int64      `json:"workRelationId"`
+	WorkLibraryID  string     `json:"workLibraryId"`
+	WorkScore      *WorkScore `json:"workScore"`
+	List           []struct {
+		WatchTime    int64   `json:"watchTime"`
+		WatchTimeStr string  `json:"watchTimeStr"`
+		Width        float64 `json:"width"`
+	} `json:"list"`
+}
+
+func (t progressTask) videoTask(chapterID int64) VideoTask {
+	item := VideoTask{
+		Name:           t.Name,
+		Type:           t.Type,
+		Status:         t.Status,
+		Status0:        t.Status0,
+		Intro:          t.Intro,
+		CompleteTime:   t.CompleteTime,
+		ChapterID:      t.ChapterID,
+		JobID:          strOf(t.JobID),
+		WorkRelationID: t.WorkRelationID,
+		WorkLibraryID:  t.WorkLibraryID,
+		WorkScore:      t.WorkScore,
+	}
+	if item.ChapterID == 0 {
+		item.ChapterID = chapterID
+	}
+	item.Finished = (t.Status0 != nil && *t.Status0 == 1) || t.Status == "已完成"
+	if len(t.List) > 0 {
+		item.WatchTime = t.List[0].WatchTime
+		item.WatchTimeText = t.List[0].WatchTimeStr
+		// The API's "width" is the pixel width of the progress bar
+		// (capped at 565px), not a percentage. Convert it so callers
+		// always see 0-100 instead of e.g. 440.9 (meaning 78%).
+		item.Progress = t.List[0].Width / taskBarWidthPx * 100
+		if item.Progress < 0 {
+			item.Progress = 0
+		} else if item.Progress > 100 {
+			item.Progress = 100
+		}
+	}
+	if item.Finished {
+		item.Progress = 100
+	} else if item.Progress >= 100 {
+		// Never claim 100% coverage on an unfinished task point.
+		// The server only flips status0 to 1 after it confirms the
+		// real watch time, which can lag behind the bar.
+		item.Progress = 99.9
+	}
+	return item
+}
+
 func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
 	ctx, err := c.StatContext(courseID, clazzID, cpi)
 	if err != nil {
@@ -635,32 +709,17 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 	if penc == "" {
 		penc = ctx.PEnc
 	}
-	type rawTask struct {
-		Name         string `json:"name"`
-		Type         string `json:"type"`
-		Status       string `json:"status"`
-		Status0      *int   `json:"status0"`
-		Intro        string `json:"intro"`
-		CompleteTime string `json:"completeTime"`
-		ChapterID    int64  `json:"chapterId"`
-		JobID        any    `json:"jobId"`
-		List         []struct {
-			WatchTime    int64   `json:"watchTime"`
-			WatchTimeStr string  `json:"watchTimeStr"`
-			Width        float64 `json:"width"`
-		} `json:"list"`
-	}
-	type rawChapter struct {
-		ID              int64     `json:"id"`
-		Label           string    `json:"label"`
-		Name            string    `json:"name"`
-		CombineName     string    `json:"combineName"`
-		CompletePercent float64   `json:"completePercent"`
-		List            []rawTask `json:"list"`
+	type progressChapter struct {
+		ID              int64          `json:"id"`
+		Label           string         `json:"label"`
+		Name            string         `json:"name"`
+		CombineName     string         `json:"combineName"`
+		CompletePercent float64        `json:"completePercent"`
+		List            []progressTask `json:"list"`
 	}
 	type page struct {
 		Data struct {
-			Results  []rawChapter `json:"results"`
+			Results  []progressChapter `json:"results"`
 			PageInfo struct {
 				TotalPage int `json:"totalPage"`
 			} `json:"pageInfo"`
@@ -699,42 +758,7 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 				row.CombineName = strings.TrimSpace(ch.Label + " " + ch.Name)
 			}
 			for _, t := range ch.List {
-				item := VideoTask{
-					Name:         t.Name,
-					Type:         t.Type,
-					Status:       t.Status,
-					Status0:      t.Status0,
-					Intro:        t.Intro,
-					CompleteTime: t.CompleteTime,
-					ChapterID:    t.ChapterID,
-					JobID:        strOf(t.JobID),
-				}
-				if item.ChapterID == 0 {
-					item.ChapterID = ch.ID
-				}
-				item.Finished = (t.Status0 != nil && *t.Status0 == 1) || t.Status == "已完成"
-				if len(t.List) > 0 {
-					item.WatchTime = t.List[0].WatchTime
-					item.WatchTimeText = t.List[0].WatchTimeStr
-					// The API's "width" is the pixel width of the progress bar
-					// (capped at 565px), not a percentage. Convert it so callers
-					// always see 0-100 instead of e.g. 440.9 (meaning 78%).
-					item.Progress = t.List[0].Width / taskBarWidthPx * 100
-					if item.Progress < 0 {
-						item.Progress = 0
-					} else if item.Progress > 100 {
-						item.Progress = 100
-					}
-				}
-				if item.Finished {
-					item.Progress = 100
-				} else if item.Progress >= 100 {
-					// Never claim 100% coverage on an unfinished task point.
-					// The server only flips status0 to 1 after it confirms the
-					// real watch time, which can lag behind the bar.
-					item.Progress = 99.9
-				}
-				row.Tasks = append(row.Tasks, item)
+				row.Tasks = append(row.Tasks, t.videoTask(ch.ID))
 			}
 			out = append(out, row)
 		}
@@ -757,6 +781,7 @@ type Attachment struct {
 	IsPassed            *bool          `json:"isPassed"`
 	Mid                 string         `json:"mid"`
 	RT                  string         `json:"rt"`
+	FastForward         bool           `json:"fastForward"`
 	JToken              string         `json:"jtoken"`
 	Enc                 string         `json:"enc"`
 	PageNum             int            `json:"pageNum"`
@@ -858,6 +883,7 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		Mid:                 strOf(m["mid"]),
 		JToken:              strOf(m["jtoken"]),
 		Enc:                 strOf(m["enc"]),
+		FastForward:         true, // missing flag keeps the old optimistic behavior
 		Card:                card,
 		Property:            prop,
 	}
@@ -883,6 +909,9 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		}
 		if a.PageNum == 0 {
 			a.PageNum = int(int64Of(prop["pagenum"]))
+		}
+		if v, ok := prop["fastforward"]; ok {
+			a.FastForward = boolOf(v)
 		}
 	}
 	if a.Name == "" {

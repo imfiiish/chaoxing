@@ -367,10 +367,16 @@ function renderDetail(summary) {
     ? `<div class="box"><b>${doneTasks}/${totalTasks}</b><span>课程任务点（含测验等）</span></div>
        <div class="box"><b>${resources}</b><span>学习资源</span></div>`
     : "";
+  const workTotal = Number(summary.workTotal) || 0;
+  const workFinished = Number(summary.workFinished) || 0;
+  const workBox = workTotal
+    ? `<div class="box"><b>${workFinished}/${workTotal}</b><span>章节测验（手动完成）</span></div>`
+    : "";
   $("#detailSummary").innerHTML = `
     <div class="box"><b>${finished}/${total}</b><span>视频 / 文档任务点</span></div>
     <div class="box"><b>${pct}%</b><span>可刷任务完成率</span></div>
     ${resourceBoxes}
+    ${workBox}
     <div class="box"><b>${state.chapters.length}</b><span>含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
 
@@ -379,7 +385,7 @@ function renderDetail(summary) {
     ? `<div class="msg">该课程已结束，超星通常会拒绝继续学习；下面的按钮已禁用。</div>`
     : "";
   if (!state.chapters.length) {
-    list.innerHTML = `<div class="muted">这个课程还没有可刷的任务点（视频 / 文档），或需要先登录/刷新。</div>`;
+    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 章节测验），或需要先登录/刷新。</div>`;
     return;
   }
   list.innerHTML = endedNotice + state.chapters.map((ch) => {
@@ -412,18 +418,37 @@ function renderDetail(summary) {
         <div class="actions">${badge} ${action}</div>
       </div>`;
     }).join("");
-    const allDone = ch.finished >= ch.total;
+    const works = (ch.works || []).map((w) => {
+      const badge = w.finished
+        ? '<span class="badge done">已完成</span>'
+        : '<span class="badge pending">未完成</span>';
+      const score = w.workScore
+        ? ` · 得分 ${(Number(w.workScore.score) || 0).toFixed(1)}`
+        : "";
+      const meta = `${w.intro ? esc(w.intro) + " · " : ""}暂不支持自动提交${score}`;
+      return `<div class="video">
+        <div class="vname">
+          <div class="t" title="${esc(w.name)}"><span class="pill">${esc(w.type || "章节测验")}</span> ${esc(w.name)}</div>
+          <div class="m">${meta}</div>
+        </div>
+        <div class="barline"><span>${w.finished ? "已完成" : "需要手动完成"}</span></div>
+        <div class="actions">${badge} <button class="tiny ghost" disabled>暂不支持</button></div>
+      </div>`;
+    }).join("");
+    const allDone = ch.finished >= ch.total || !ch.total;
+    const workSub = ch.workTotal ? ` · 测验 ${ch.workFinished}/${ch.workTotal}` : "";
     return `<div class="chapter">
       <div class="chapter-head">
         <div>
           <div class="title">${esc(ch.combineName || ch.name)}</div>
-          <div class="sub">${ch.finished}/${ch.total} 个任务点已完成</div>
+          <div class="sub">${ch.finished}/${ch.total} 个刷课任务点已完成${workSub}</div>
         </div>
         <div class="row">
           <button class="tiny ghost" data-watch-chapter="${ch.id}" ${allDone || ended ? "disabled" : ""}>刷本章</button>
         </div>
       </div>
       ${videos}
+      ${works}
     </div>`;
   }).join("");
 

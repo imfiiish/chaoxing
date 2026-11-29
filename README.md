@@ -51,6 +51,7 @@ cd chaoxing
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
+| 章节测验展示 | 单独列出章节测验 / 作业，显示完成状态与得分；只展示，不自动提交 |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
 | 自动刷任务点 | 视频 + 文档：单个 / 单章 / 整门课；默认 3 路并发、可调到 6 路；后台任务、可停止 |
 | 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
@@ -92,6 +93,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 - 视频时长、`attDurationEnc`、`videoFaceCaptureEnc` 来自章节卡片
   `GET https://mooc1.chaoxing.com/mooc-ans/knowledge/cards?...` 内联的 `mArg = {...}`。
 - 心跳间隔默认 60 秒，`playingTime` 每次 +60；首个包 `isdrag=3`，之后 `isdrag=0`。
+- 章节卡片里 `property.fastforward=false` 表示视频禁拖拽，此时跳过 `isdrag=4`
+  的“瞬间完成”尝试，避免无效请求和 403。
 - 任务点进度接口返回的 `list[].width` 是**进度条像素宽度**（满宽 565px），
   不是百分比；后端会换算成 0–100，未确认完成的任务点最多显示 99.9%。
 - 借鉴 [Samueli924/chaoxing](https://github.com/Samueli924/chaoxing) 的做法：
@@ -186,9 +189,9 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 
 ## 当前范围
 
-已实现：**视频任务点 + 文档任务点**（多账号）。
+已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**状态与分数展示**。
 
-尚未实现：章节测验 / 作业提交、讨论、签到等写操作。
+尚未实现：章节测验 / 作业**自动提交**、讨论、签到等写操作。
 
 接口字段备忘见 [`docs/chaoxing-api.md`](docs/chaoxing-api.md)（不含 Cookie / token）。
 

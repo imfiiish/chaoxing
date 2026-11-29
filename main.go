@@ -194,37 +194,48 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type chapterOut struct {
-		ID          int64          `json:"id"`
-		Label       string         `json:"label"`
-		Name        string         `json:"name"`
-		CombineName string         `json:"combineName"`
-		Finished    int            `json:"finished"`
-		Total       int            `json:"total"`
-		Videos      []cx.VideoTask `json:"videos"`
+		ID           int64          `json:"id"`
+		Label        string         `json:"label"`
+		Name         string         `json:"name"`
+		CombineName  string         `json:"combineName"`
+		Finished     int            `json:"finished"`
+		Total        int            `json:"total"`
+		WorkFinished int            `json:"workFinished"`
+		WorkTotal    int            `json:"workTotal"`
+		Videos       []cx.VideoTask `json:"videos"`
+		Works        []cx.VideoTask `json:"works"`
 	}
 	var out []chapterOut
 	finished, total := 0, 0
+	workFinished, workTotal := 0, 0
 	for _, ch := range chapters {
-		var vids []cx.VideoTask
+		var vids, works []cx.VideoTask
 		for _, t := range ch.Tasks {
 			if t.Type == "" {
 				t.Type = "视频"
 			}
-			if t.Type != "视频" && t.Type != "文档" {
-				continue
-			}
-			vids = append(vids, t)
-			total++
-			if t.Finished {
-				finished++
+			switch {
+			case t.Type == "视频" || t.Type == "文档":
+				vids = append(vids, t)
+				total++
+				if t.Finished {
+					finished++
+				}
+			case isWorkTask(t):
+				works = append(works, t)
+				workTotal++
+				if t.Finished {
+					workFinished++
+				}
 			}
 		}
-		if len(vids) == 0 {
+		if len(vids) == 0 && len(works) == 0 {
 			continue
 		}
 		out = append(out, chapterOut{
 			ID: ch.ID, Label: ch.Label, Name: ch.Name, CombineName: ch.CombineName,
 			Finished: countDone(vids), Total: len(vids), Videos: vids,
+			WorkFinished: countDone(works), WorkTotal: len(works), Works: works,
 		})
 	}
 	// Resource/task totals come from the stat2 task page; failure to load them
@@ -234,10 +245,23 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		courseSummary = cs
 	}
 	writeJSON(w, 200, map[string]any{
-		"chapters":      out,
-		"summary":       map[string]any{"finished": finished, "total": total},
+		"chapters": out,
+		"summary": map[string]any{
+			"finished": finished, "total": total,
+			"workFinished": workFinished, "workTotal": workTotal,
+		},
 		"courseSummary": courseSummary,
 	})
+}
+
+// isWorkTask reports whether a progress item is a chapter quiz/assignment.
+// These are displayed for completeness but never submitted automatically.
+func isWorkTask(t cx.VideoTask) bool {
+	switch t.Type {
+	case "章节测验", "测验", "作业":
+		return true
+	}
+	return t.WorkRelationID != 0 || strings.HasPrefix(t.JobID, "work-")
 }
 
 func countDone(v []cx.VideoTask) int {

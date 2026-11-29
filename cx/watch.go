@@ -470,18 +470,24 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	}
 
 	// Some videos accept a single "drag to the end" event as completed.
-	// It costs one request and often finishes short videos instantly.
-	fast := base
-	fast.PlayingTime = duration
-	fast.IsDrag = 4
-	if res, ferr := c.SendVideoLog(fast); ferr == nil {
-		if res.IsPassed {
-			logf("  瞬间完成（isdrag=4）")
-			return true, nil
+	// It costs one request and often finishes short videos instantly. When
+	// the attachment says fast-forward is disabled, skip the attempt: the
+	// server rejects it and it only wastes a request.
+	if att.FastForward {
+		fast := base
+		fast.PlayingTime = duration
+		fast.IsDrag = 4
+		if res, ferr := c.SendVideoLog(fast); ferr == nil {
+			if res.IsPassed {
+				logf("  瞬间完成（isdrag=4）")
+				return true, nil
+			}
+			logf("  瞬间完成未通过，改为正常观看")
+		} else {
+			logf("  瞬间完成尝试失败：%v", ferr)
 		}
-		logf("  瞬间完成未通过，改为正常观看")
 	} else {
-		logf("  瞬间完成尝试失败：%v", ferr)
+		logf("  该视频不允许快进，跳过瞬间完成尝试")
 	}
 
 	stuckAtEnd := 0
