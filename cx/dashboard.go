@@ -1,6 +1,7 @@
 package cx
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -16,7 +17,6 @@ const mobileLearn = "https://mobilelearn.chaoxing.com"
 // safe and cuts the number of scrapes when the drawer is reopened.
 const (
 	courseStatsTTL = 3 * time.Minute
-	courseTodoTTL  = 4 * time.Minute
 	courseSignTTL  = 2 * time.Minute
 	courseActTTL   = 2 * time.Minute
 	courseWorkTTL  = 2 * time.Minute
@@ -120,9 +120,12 @@ func pickStr(m map[string]any, keys ...string) string { return strOf(pick(m, key
 
 func errorBox(err error) map[string]any { return map[string]any{"error": err.Error()} }
 
-// CourseStats aggregates the stat2 "学习记录" modules shown on the overview
-// tab. Requests run in parallel (max 6 at a time) and a failed module is
-// reported inline instead of failing the whole tab.
+// CourseStats aggregates the stat2 "学习记录" modules like studyData.js
+// init() does. The set of requested modules depends on the flags embedded in
+// the study-data page (showScore / showSelfExam / showCxClass /
+// haveLivePlaybackTime / isDigitalTextbook / v). Requests run in parallel
+// (max 6 at a time) and a failed module is reported inline instead of failing
+// the whole tab.
 func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, error) {
 	key := fmt.Sprintf("dash:%d:%d:stats", courseID, clazzID)
 	return cacheDo(c.cache, key, courseStatsTTL, func() (map[string]any, error) {
@@ -131,31 +134,61 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 			return nil, err
 		}
 		common := studyParams(ctx, courseID, clazzID, cpi)
-		// Only the modules the overview actually renders. The Python dashboard
-		// (and our first version) also fetched self-exam/score/ai-evaluate-stat/
-		// cxclass, which the UI never uses.
-		endpoints := []struct{ key, path string }{
-			{"job", "job"},
-			{"work", "work"},
-			{"test", "test"},
-			{"point", "point"},
-			{"groupTask", "groupTask"},
-			{"live", "live"},
-			{"weekPv", "weekPv"},
+		// Modules without explicit ut:"s" in studyData.js inherit the page's
+		// #enc-ut, which is empty on study-data/index.
+		noUT := cloneValues(common)
+		noUT.Set("ut", "")
+		scoreParams := cloneValues(noUT)
+		scoreParams.Set("fromData", strconv.FormatBool(ctx.ShowScore))
+
+		type endpoint struct {
+			key, path string
+			params    url.Values
 		}
+		endpoints := []endpoint{
+			{"job", "job", noUT},
+			{"work", "work", noUT},
+			{"test", "test", noUT},
+			{"point", "point", common},
+			{"groupTask", "groupTask", common},
+			{"weekPv", "weekPv", noUT},
+			{"videoTest", "videoTest", common},
+			{"score", "score", scoreParams},
+		}
+		if ctx.HaveLivePlaybackTime {
+			endpoints = append(endpoints, endpoint{"live", "live", common})
+		}
+		if ctx.ShowCxClass {
+			endpoints = append(endpoints, endpoint{"cxclass", "cxclass", common})
+		}
+		if ctx.ShowSelfExam {
+			endpoints = append(endpoints, endpoint{"selfExam", "self-exam", common})
+		}
+		if ctx.V == 3 {
+			endpoints = append(endpoints,
+				endpoint{"nearTask", "nearTask", noUT},
+				endpoint{"behindTask", "behindTask", noUT},
+				endpoint{"weekTask", "weekTask", noUT},
+				endpoint{"importWeekTask", "importWeekTask", noUT},
+			)
+			if !ctx.IsDigitalTextbook {
+				endpoints = append(endpoints, endpoint{"aiEvaluateStat", "ai-evaluate-stat", common})
+			}
+		}
+
 		out := make(map[string]any, len(endpoints)+4)
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 6)
 		for _, ep := range endpoints {
 			wg.Add(1)
-			go func(ep struct{ key, path string }) {
+			go func(ep endpoint) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				var payload map[string]any
 				var res any
-				if err := c.getJSONOnce(statAPI+"/study-data/"+ep.path, common, ctx.Page, &payload); err != nil {
+				if err := c.getJSONOnce(statAPI+"/study-data/"+ep.path, ep.params, ctx.Page, &payload); err != nil {
 					res = errorBox(err)
 				} else {
 					res = payload
@@ -165,6 +198,7 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 				mu.Unlock()
 			}(ep)
 		}
+		// 签到模块是 POST，和 JS 一样带 semesterName/mixtureType。
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -172,7 +206,7 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 			defer func() { <-sem }()
 			form := cloneValues(common)
 			form.Set("semesterName", "")
-			form.Set("mixtureType", "")
+			form.Set("mixtureType", ctx.MixtureType)
 			var payload map[string]any
 			var res any
 			if err := c.postJSON(statAPI+"/study-data/sign", nil, form, ctx.Page, &payload); err != nil {
@@ -186,45 +220,46 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 		}()
 		wg.Wait()
 
-		behind, near, terr := c.courseTodoBuckets(courseID, clazzID, cpi, ctx)
-		if terr != nil {
-			out["behindTask"] = errorBox(terr)
-			out["nearTask"] = errorBox(terr)
-		} else {
-			out["behindTask"] = map[string]any{"data": behind}
-			out["nearTask"] = map[string]any{"data": near}
+		// studyTaskRemind 是网页在 work/test/videoTest/groupTask 返回后追加的
+		// POST，只在 v==3 时发送；失败不影响概览。
+		if ctx.V == 3 {
+			form := cloneValues(noUT)
+			form.Set("finishData", buildFinishData(out, ctx))
+			_, _, _ = c.post(statAPI+"/study-data/studyTaskRemind", nil, form, ctx.Page)
 		}
 		return out, nil
 	})
 }
 
-func (c *Client) courseTodoBuckets(courseID, clazzID, cpi int64, ctx *StatContext) (behind, near []map[string]any, err error) {
-	type buckets struct {
-		behind []map[string]any
-		near   []map[string]any
-	}
-	key := fmt.Sprintf("dash:%d:%d:todos", courseID, clazzID)
-	out, err := cacheDo(c.cache, key, courseTodoTTL, func() (buckets, error) {
-		common := studyParams(ctx, courseID, clazzID, cpi)
-		fetch := func(name string) ([]map[string]any, error) {
-			var payload struct {
-				Data []map[string]any `json:"data"`
-			}
-			if err := c.getJSONOnce(statAPI+"/study-data/"+name, common, ctx.Page, &payload); err != nil {
-				return nil, err
-			}
-			return payload.Data, nil
+// buildFinishData mirrors the finishData object passed to studyTaskRemind in
+// studyData.js (including the original "testFinshNum" typo).
+func buildFinishData(out map[string]any, ctx *StatContext) string {
+	data := func(key string) map[string]any {
+		box, _ := out[key].(map[string]any)
+		if box == nil {
+			return nil
 		}
-		var b buckets
-		// A failing bucket should not hide the other one.
-		b.behind, _ = fetch("behindTask")
-		b.near, _ = fetch("nearTask")
-		return b, nil
-	})
-	if err != nil {
-		return nil, nil, err
+		d, _ := box["data"].(map[string]any)
+		return d
 	}
-	return out.behind, out.near, nil
+	work := data("work")
+	test := data("test")
+	videoTest := data("videoTest")
+	group := data("groupTask")
+	m := map[string]any{
+		"workFinishNum":       int64Of(work["finishCount"]),
+		"workPublishNum":      int64Of(work["receivedNum"]),
+		"testFinshNum":        int64Of(test["testNum"]),
+		"testPublishNum":      int64Of(test["receivedNum"]),
+		"videoTestFinshNum":   int64Of(videoTest["finishCount"]),
+		"videoTestPublishNum": int64Of(videoTest["count"]),
+		"taskFinishNum":       int64Of(group["taskNum"]),
+		"taskPublishNum":      int64Of(group["publishTaskNum"]),
+		"examFinishNum":       ctx.ExamFinishNum,
+		"examPublishNum":      ctx.ExamPublishNum,
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 // ChapterExams lists chapter quizzes with their score/status.
@@ -236,13 +271,15 @@ func (c *Client) ChapterExams(courseID, clazzID, cpi int64) (map[string]any, err
 			return nil, err
 		}
 		common := studyParams(ctx, courseID, clazzID, cpi)
+		referer := fmt.Sprintf("%s/chapter-exam/s/index?courseid=%d&clazzid=%d&cpi=%d&ut=s&pEnc=%s",
+			statAPI, courseID, clazzID, cpi, url.QueryEscape(ctx.PEnc))
 		var results []map[string]any
 		totalPage := 1
-		for page := 1; page <= totalPage && page <= 20; page++ {
+		for page := 1; page <= totalPage && page <= maxProgressPages; page++ {
 			params := cloneValues(common)
 			params.Set("page", strconv.Itoa(page))
 			params.Set("pageSize", "16")
-			params.Set("status", "")
+			params.Set("status", "0")
 			var payload struct {
 				Data struct {
 					Results  []map[string]any `json:"results"`
@@ -251,13 +288,16 @@ func (c *Client) ChapterExams(courseID, clazzID, cpi int64) (map[string]any, err
 					} `json:"pageInfo"`
 				} `json:"data"`
 			}
-			if err := c.getJSONOnce(statAPI+"/chapter-exam/s/tests/data", params, ctx.Page, &payload); err != nil {
+			if err := c.getJSONOnce(statAPI+"/chapter-exam/s/tests/data", params, referer, &payload); err != nil {
 				return nil, err
 			}
 			results = append(results, payload.Data.Results...)
 			totalPage = payload.Data.PageInfo.TotalPage
 			if totalPage < 1 {
 				totalPage = 1
+			}
+			if page < totalPage {
+				time.Sleep(200 * time.Millisecond)
 			}
 		}
 		items := make([]map[string]any, 0, len(results))
@@ -280,29 +320,48 @@ func (c *Client) ChapterExams(courseID, clazzID, cpi int64) (map[string]any, err
 	})
 }
 
-// Works lists the course assignments.
+// Works lists the course assignments. The real page requests 16 rows at a
+// time and walks totalPage; pageSize=50 in one shot would silently drop
+// everything after the first 50 assignments.
 func (c *Client) Works(courseID, clazzID, cpi int64) (map[string]any, error) {
 	key := fmt.Sprintf("dash:%d:%d:works", courseID, clazzID)
 	return cacheDo(c.cache, key, courseWorkTTL, func() (map[string]any, error) {
 		params := url.Values{
-			"page":     {"1"},
-			"pageSize": {"50"},
+			"pageSize": {"16"},
 			"courseid": {i64(courseID)},
 			"clazzid":  {i64(clazzID)},
 			"cpi":      {i64(cpi)},
 			"personId": {i64(cpi)},
 			"ut":       {"s"},
 		}
-		var payload struct {
-			Total any              `json:"total"`
-			Data  []map[string]any `json:"data"`
+		var all []map[string]any
+		totalPage := 1
+		var total any
+		for page := 1; page <= totalPage && page <= maxProgressPages; page++ {
+			params.Set("page", strconv.Itoa(page))
+			var payload struct {
+				Total     any              `json:"total"`
+				Data      []map[string]any `json:"data"`
+				TotalPage int              `json:"totalPage"`
+			}
+			if err := c.getJSONOnce(statAPI+"/work-stastics/stu-works", params,
+				fmt.Sprintf("%s/work-stastics/stu-index?courseid=%d&clazzid=%d&cpi=%d&ut=s", stat, courseID, clazzID, cpi), &payload); err != nil {
+				return nil, err
+			}
+			all = append(all, payload.Data...)
+			if payload.Total != nil {
+				total = payload.Total
+			}
+			totalPage = payload.TotalPage
+			if totalPage < 1 {
+				totalPage = 1
+			}
+			if page < totalPage {
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
-		if err := c.getJSONOnce(statAPI+"/work-stastics/stu-works", params,
-			stat+"/work-stastics/stu-index", &payload); err != nil {
-			return nil, err
-		}
-		items := make([]map[string]any, 0, len(payload.Data))
-		for _, w := range payload.Data {
+		items := make([]map[string]any, 0, len(all))
+		for _, w := range all {
 			items = append(items, map[string]any{
 				"id":          pick(w, "wrId", "workRelationAnswerId"),
 				"title":       pick(w, "title"),
@@ -319,7 +378,6 @@ func (c *Client) Works(courseID, clazzID, cpi int64) (map[string]any, error) {
 				"workId":      pick(w, "workId"),
 			})
 		}
-		total := payload.Total
 		if total == nil {
 			total = len(items)
 		}
@@ -327,29 +385,46 @@ func (c *Client) Works(courseID, clazzID, cpi int64) (map[string]any, error) {
 	})
 }
 
-// Exams lists the course exams.
+// Exams lists the course exams with the same 16-row pagination as the web page.
 func (c *Client) Exams(courseID, clazzID, cpi int64) (map[string]any, error) {
 	key := fmt.Sprintf("dash:%d:%d:exams", courseID, clazzID)
 	return cacheDo(c.cache, key, courseWorkTTL, func() (map[string]any, error) {
 		params := url.Values{
-			"page":     {"1"},
-			"pageSize": {"50"},
+			"pageSize": {"16"},
 			"courseid": {i64(courseID)},
 			"clazzid":  {i64(clazzID)},
 			"cpi":      {i64(cpi)},
 			"personId": {i64(cpi)},
 			"ut":       {"s"},
 		}
-		var payload struct {
-			Total any              `json:"total"`
-			Data  []map[string]any `json:"data"`
+		var all []map[string]any
+		totalPage := 1
+		var total any
+		for page := 1; page <= totalPage && page <= maxProgressPages; page++ {
+			params.Set("page", strconv.Itoa(page))
+			var payload struct {
+				Total     any              `json:"total"`
+				Data      []map[string]any `json:"data"`
+				TotalPage int              `json:"totalPage"`
+			}
+			if err := c.getJSONOnce(statAPI+"/exam-stastics/stu-exams", params,
+				fmt.Sprintf("%s/exam-stastics/stu-index?courseid=%d&clazzid=%d&cpi=%d&ut=s", stat, courseID, clazzID, cpi), &payload); err != nil {
+				return nil, err
+			}
+			all = append(all, payload.Data...)
+			if payload.Total != nil {
+				total = payload.Total
+			}
+			totalPage = payload.TotalPage
+			if totalPage < 1 {
+				totalPage = 1
+			}
+			if page < totalPage {
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
-		if err := c.getJSONOnce(statAPI+"/exam-stastics/stu-exams", params,
-			stat+"/exam-stastics/stu-index", &payload); err != nil {
-			return nil, err
-		}
-		items := make([]map[string]any, 0, len(payload.Data))
-		for _, e := range payload.Data {
+		items := make([]map[string]any, 0, len(all))
+		for _, e := range all {
 			items = append(items, map[string]any{
 				"id":          pick(e, "examId", "id"),
 				"title":       pick(e, "title", "name"),
@@ -363,7 +438,6 @@ func (c *Client) Exams(courseID, clazzID, cpi int64) (map[string]any, error) {
 				"score":       pick(e, "getScore", "examScore"),
 			})
 		}
-		total := payload.Total
 		if total == nil {
 			total = len(items)
 		}
@@ -384,17 +458,22 @@ func (c *Client) Signs(courseID, clazzID, cpi int64) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		referer := mobileLearn + "/page/sign/signStatisticsDetail"
-		params := url.Values{
+		referer := fmt.Sprintf("%s/page/sign/signStatisticsDetail?courseId=%d&classId=%d&cpi=%d",
+			mobileLearn, courseID, clazzID, cpi)
+		base := url.Values{
 			"classId":  {i64(clazzID)},
 			"courseId": {i64(courseID)},
 			"puid":     {me.UID},
-			"pageSize": {"9999"},
+			"duid":     {""},
+			"denc":     {""},
 		}
+		statParams := cloneValues(base)
+		actParams := cloneValues(base)
+		actParams.Set("pageSize", "9999")
 		var stat struct {
 			Data map[string]any `json:"data"`
 		}
-		if err := c.getJSONOnce(mobileLearn+"/v2/apis/signStat/getUserStat2", params, referer, &stat); err != nil {
+		if err := c.getJSONOnce(mobileLearn+"/v2/apis/signStat/getUserStat2", statParams, referer, &stat); err != nil {
 			return nil, err
 		}
 		var act struct {
@@ -403,7 +482,7 @@ func (c *Client) Signs(courseID, clazzID, cpi int64) (map[string]any, error) {
 				Total any              `json:"total"`
 			} `json:"data"`
 		}
-		if err := c.getJSONOnce(mobileLearn+"/v2/apis/signStat/getActiveList", params, referer, &act); err != nil {
+		if err := c.getJSONOnce(mobileLearn+"/v2/apis/signStat/getActiveList", actParams, referer, &act); err != nil {
 			return nil, err
 		}
 		activities := make([]map[string]any, 0, len(act.Data.List))
@@ -505,7 +584,42 @@ func (c *Client) Activities(courseID, clazzID, cpi int64) (map[string]any, error
 		sort.SliceStable(items, func(i, j int) bool {
 			return int64Of(items[i]["startTime"]) > int64Of(items[j]["startTime"])
 		})
-		return map[string]any{"items": items, "total": len(items)}, nil
+
+		// 页面在 activelist 成功后还会请求 active/getData，把返回的
+		// activeList3（任务引擎的学习任务）展示在“进行中”下面。
+		var extra struct {
+			Data []map[string]any `json:"data"`
+		}
+		extraParams := url.Values{
+			"DB_STRATEGY": {"DEFAULT"},
+			"courseId":    {i64(courseID)},
+			"classId":     {i64(clazzID)},
+		}
+		groupTasks := []map[string]any{}
+		if err := c.getJSONOnce(mobileLearn+"/v2/apis/active/getData", extraParams, referer, &extra); err == nil {
+			for _, g := range extra.Data {
+				groupTasks = append(groupTasks, g)
+				items = append(items, map[string]any{
+					"id":                    g["id"],
+					"type":                  "task",
+					"typeName":              "任务",
+					"name":                  pick(g, "name"),
+					"startTime":             nil,
+					"endTime":               nil,
+					"status":                1,
+					"statusStr":             "进行中",
+					"logo":                  pick(g, "cover"),
+					"attendNum":             nil,
+					"releaseNum":            nil,
+					"userStatus":            nil,
+					"planCount":             pick(g, "planCount"),
+					"planFinishCount":       pick(g, "planFinishCount"),
+					"taskStudyProgress":     pick(g, "taskStudyProgress"),
+					"userTaskQualifyStatus": pick(g, "userTaskQualifyStatus"),
+				})
+			}
+		}
+		return map[string]any{"items": items, "total": len(items), "groupTasks": groupTasks}, nil
 	})
 }
 

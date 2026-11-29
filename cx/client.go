@@ -282,7 +282,7 @@ func (c *Client) Login(force bool) (*Me, error) {
 }
 
 func (c *Client) loadMe() (*Me, error) {
-	_, body, err := c.raw(http.MethodGet, "https://sso.chaoxing.com/apis/login/userLogin4Uname.do", nil, nil, "")
+	_, body, err := c.rawWith(http.MethodGet, "https://sso.chaoxing.com/apis/login/userLogin4Uname.do", nil, nil, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -362,6 +362,13 @@ func (c *Client) Relogin() (*Me, error) {
 // ------------------------------------------------------------------ requests
 
 func (c *Client) raw(method, u string, params, form url.Values, referer string) (*http.Response, []byte, error) {
+	return c.rawWith(method, u, params, form, referer, form != nil)
+}
+
+// rawWith lets callers mark a GET as an AJAX request. Chaoxing's pages use
+// jQuery, which sends X-Requested-With and a JSON Accept on every $.ajax call
+// (including GETs). Page navigations such as study-data/index do not.
+func (c *Client) rawWith(method, u string, params, form url.Values, referer string, ajax bool) (*http.Response, []byte, error) {
 	if params != nil {
 		u += "?" + params.Encode()
 	}
@@ -376,9 +383,15 @@ func (c *Client) raw(method, u string, params, form url.Values, referer string) 
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	if ajax {
+		req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	}
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		if parsed, perr := url.Parse(u); perr == nil && parsed.Host != "" {
+			req.Header.Set("Origin", parsed.Scheme+"://"+parsed.Host)
+		}
 	}
 	if referer != "" {
 		req.Header.Set("Referer", referer)
@@ -403,18 +416,23 @@ var timeoutHints = []string{
 // get performs a request after making sure we are logged in and retries once
 // when the session has expired.
 func (c *Client) get(u string, params url.Values, referer string) (*http.Response, []byte, error) {
-	return c.request(http.MethodGet, u, params, nil, referer, true)
+	return c.requestWith(http.MethodGet, u, params, nil, referer, true, false)
+}
+
+// getAJAX is get with the headers a jQuery $.ajax GET would send.
+func (c *Client) getAJAX(u string, params url.Values, referer string) (*http.Response, []byte, error) {
+	return c.requestWith(http.MethodGet, u, params, nil, referer, true, true)
 }
 
 func (c *Client) post(u string, params, form url.Values, referer string) (*http.Response, []byte, error) {
-	return c.request(http.MethodPost, u, params, form, referer, true)
+	return c.requestWith(http.MethodPost, u, params, form, referer, true, true)
 }
 
-func (c *Client) request(method, u string, params, form url.Values, referer string, retry bool) (*http.Response, []byte, error) {
+func (c *Client) requestWith(method, u string, params, form url.Values, referer string, retry, ajax bool) (*http.Response, []byte, error) {
 	if err := c.ensureLogin(); err != nil {
 		return nil, nil, err
 	}
-	resp, body, err := c.raw(method, u, params, form, referer)
+	resp, body, err := c.rawWith(method, u, params, form, referer, ajax)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -428,7 +446,7 @@ func (c *Client) request(method, u string, params, form url.Values, referer stri
 				if _, lerr := c.Login(false); lerr != nil {
 					return nil, nil, lerr
 				}
-				return c.request(method, u, params, form, referer, false)
+				return c.requestWith(method, u, params, form, referer, false, ajax)
 			}
 		}
 	}
@@ -442,7 +460,7 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 		if backoff[attempt] > 0 {
 			time.Sleep(backoff[attempt])
 		}
-		resp, body, err := c.get(u, params, referer)
+		resp, body, err := c.getAJAX(u, params, referer)
 		if err != nil {
 			return err
 		}
@@ -467,7 +485,7 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 // them would multiply the request burst that caused the challenge in the first
 // place. Errors are surfaced to the caller (the UI shows them inline).
 func (c *Client) getJSONOnce(u string, params url.Values, referer string, out any) error {
-	resp, body, err := c.get(u, params, referer)
+	resp, body, err := c.getAJAX(u, params, referer)
 	if err != nil {
 		return err
 	}
@@ -655,6 +673,18 @@ type StatContext struct {
 	OpenC   string
 	Page    string
 	Context string
+
+	// Flags offered by the study-data page. The overview calls different
+	// modules depending on them (see studyData.js init()).
+	ShowScore            bool
+	ShowSelfExam         bool
+	ShowCxClass          bool
+	HaveLivePlaybackTime bool
+	IsDigitalTextbook    bool
+	V                    int
+	MixtureType          string
+	ExamFinishNum        int
+	ExamPublishNum       int
 }
 
 // CourseSummary is the task/resource overview shown on the course detail page.
@@ -683,6 +713,17 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 		page = resp.Request.URL.String()
 	}
 	html := string(body)
+	// The study page normally answers 200 HTML. When stat2 rate limits the
+	// client it serves 202 + antispiderShowVerify.ac (title “提示页面”) for
+	// this URL too, not only for the JSON endpoints. Treat that as ErrAntiBot
+	// so taskPoints refreshes the token and retries instead of using empty
+	// pEnc/jobEnc and then failing on progress/detail.
+	if strings.Contains(page, "antispider") || strings.Contains(html, "提示页面") {
+		return nil, htmlResponseError(stat+"/study-data/index", body)
+	}
+	if resp != nil && resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{Code: resp.StatusCode, URL: stat + "/study-data/index"}
+	}
 	grab := func(re *regexp.Regexp) string {
 		m := re.FindStringSubmatch(html)
 		if len(m) > 1 {
@@ -690,13 +731,45 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 		}
 		return ""
 	}
-	return &StatContext{
-		PEnc:    grab(statPEncRe),
-		JobEnc:  grab(statJobEncRe),
-		OpenC:   grab(statOpenCRe),
-		Context: "/stat2",
-		Page:    page,
-	}, nil
+	ctx := &StatContext{
+		PEnc:              grab(statPEncRe),
+		JobEnc:            grab(statJobEncRe),
+		OpenC:             grab(statOpenCRe),
+		Context:           "/stat2",
+		Page:              page,
+		MixtureType:       grab(statMixTypeRe),
+		IsDigitalTextbook: grab(statDigitalRe) == "1",
+	}
+	for _, m := range statBoolRe.FindAllStringSubmatch(html, -1) {
+		switch m[1] {
+		case "showScore":
+			ctx.ShowScore = m[2] == "true"
+		case "showSelfExam":
+			ctx.ShowSelfExam = m[2] == "true"
+		case "showCxClass":
+			ctx.ShowCxClass = m[2] == "true"
+		case "haveLivePlaybackTime":
+			ctx.HaveLivePlaybackTime = m[2] == "true"
+		}
+	}
+	if v := grab(statVRe); v != "" {
+		ctx.V, _ = strconv.Atoi(v)
+	}
+	for _, m := range statExamRe.FindAllStringSubmatch(html, -1) {
+		n, _ := strconv.Atoi(m[2])
+		if m[1] == "Finish" {
+			ctx.ExamFinishNum = n
+		} else {
+			ctx.ExamPublishNum = n
+		}
+	}
+	if ctx.MixtureType == "" {
+		ctx.MixtureType = "0"
+	}
+	if ctx.PEnc == "" && ctx.JobEnc == "" {
+		return nil, fmt.Errorf("%w: study-data/index 没有返回 pEnc/jobEnc", ErrAntiBot)
+	}
+	return ctx, nil
 }
 
 // taskBarWidthPx is the pixel width of the task-point progress bar on the
@@ -763,6 +836,11 @@ var (
 	statPEncRe    = regexp.MustCompile(`id="pEnc"[^>]*value="([^"]*)"`)
 	statJobEncRe  = regexp.MustCompile(`var jobEnc = '([^']*)'`)
 	statOpenCRe   = regexp.MustCompile(`var openc = '([^']*)'`)
+	statBoolRe    = regexp.MustCompile(`(?m)^\s*(?:var\s+)?(showScore|showSelfExam|showCxClass|haveLivePlaybackTime)\s*=\s*(true|false)`)
+	statMixTypeRe = regexp.MustCompile(`mixtureType\s*=\s*'([^']*)'`)
+	statDigitalRe = regexp.MustCompile(`isDigitalTextbook\s*=\s*'?([^'"\s;]+)`)
+	statVRe       = regexp.MustCompile(`var v\s*=\s*(\d+)`)
+	statExamRe    = regexp.MustCompile(`exam(Finish|Publish)Num\s*=\s*(\d+)`)
 	cardCountRe   = regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`)
 	attRTRe       = regexp.MustCompile(`-rt_([1d])`)
 )
@@ -976,7 +1054,7 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 	}
 	var out []ChapterTasks
 	totalPage := 1
-	for p := 1; p <= totalPage && p <= 30; p++ {
+	for p := 1; p <= totalPage && p <= maxProgressPages; p++ {
 		if referer == "" {
 			ctx, err := c.StatContext(courseID, clazzID, cpi)
 			if err != nil {
@@ -991,13 +1069,15 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 			if penc == "" {
 				penc = ctx.PEnc
 			}
-			referer = ctx.Page
+			// task.js runs on task/s/index and that page is the AJAX Referer.
+			referer = fmt.Sprintf("%s/task/s/index?courseid=%d&cpi=%d&clazzid=%d&ut=s&pEnc=%s",
+				statAPI, courseID, cpi, clazzID, url.QueryEscape(penc))
 		}
 		// Space out requests: a tight burst is what triggers the challenge page.
+		// Keep the 200-340ms jitter documented in README: a 591-task course is
+		// 37 pages, and real courses can be much larger than the old 30-page cap.
 		if p > 1 && retries == 0 {
-			// Light pacing only: the dashboard proves tight page bursts are
-			// fine, so keep this short to avoid adding seconds to large courses.
-			time.Sleep(80*time.Millisecond + time.Duration(p%3)*40*time.Millisecond)
+			time.Sleep(200*time.Millisecond + time.Duration(p%3)*70*time.Millisecond)
 		}
 		var pg page
 		params := url.Values{
@@ -1008,9 +1088,9 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 			"pEnc":     {penc},
 			"page":     {strconv.Itoa(p)},
 			"pageSize": {"16"},
-			"status":   {""},
+			"status":   {"0"},
 		}
-		resp, body, err := c.get(statAPI+"/task/s/progress/detail", params, referer)
+		resp, body, err := c.getAJAX(statAPI+"/task/s/progress/detail", params, referer)
 		switch {
 		case err != nil:
 			return nil, err
@@ -1055,6 +1135,12 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 	}
 	return out, nil
 }
+
+// maxProgressPages bounds pagination of the progress API. It must stay well
+// above real course sizes: a 591-task course already reports totalPage=37, and
+// the previous 30-page cap silently dropped the last chapters (and therefore
+// their video/document watch jobs).
+const maxProgressPages = 200
 
 // statRetryPause is the backoff between attempts of a rate limited progress
 // request. Deliberately short: the caller has a cached task list to fall back
@@ -1124,7 +1210,7 @@ func (c *Client) chapterCardsCached(courseID, clazzID, cpi, chapterID int64) ([]
 // needs to open a knowledge-point quiz.
 func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attachment, map[string]any, error) {
 	studyURL := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
-	resp, body, err := c.get(
+	resp, body, err := c.getAJAX(
 		mooc1+"/mooc-ans/mycourse/studentstudyAjax",
 		url.Values{
 			"courseId":  {i64(courseID)},
@@ -1166,7 +1252,7 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 			"isMicroCourse": {"false"},
 			"editorPreview": {"0"},
 		}
-		_, page, err := c.get(mooc1+"/mooc-ans/knowledge/cards", params, studyURL)
+		_, page, err := c.getAJAX(mooc1+"/mooc-ans/knowledge/cards", params, studyURL)
 		if err != nil {
 			return nil, nil, err
 		}

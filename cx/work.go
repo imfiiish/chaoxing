@@ -846,7 +846,7 @@ func (c *Client) workValidate(page *WorkPage) error {
 		"cpi":         {page.Fields["cpi"]},
 		"_":           {strconv.FormatInt(time.Now().UnixMilli(), 10)},
 	}
-	_, body, err := c.get(mooc1+"/mooc-ans/work/validate", params, page.Referer)
+	_, body, err := c.getAJAX(mooc1+"/mooc-ans/work/validate", params, page.Referer)
 	if err != nil {
 		return err
 	}

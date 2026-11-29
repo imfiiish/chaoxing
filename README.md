@@ -184,7 +184,11 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 - 任务点有两级缓存：刷课任务用 20 秒（保证状态新鲜），右栏阅读用 4 分钟（避免重复翻页）；
   「刷新进度」会同时失效两者。
 - 章节卡片按「课程 + 章节」缓存 90 秒：同一章多个视频不再重复 4–6 个请求（学习页 token + 卡片列表）。
-- 概览只取实际展示的 7 个 `study-data/*` 模块（最多 6 路并行），单个失败只在该模块显示错误，不拖垮整页。
+- 概览按 `study-data/index` 里的 `showScore` / `showSelfExam` / `showCxClass` / `haveLivePlaybackTime` /
+  `isDigitalTextbook` / `v` 条件请求 12–17 个 `study-data/*` 模块（最多 6 路并行），
+  并补上网页会发的 `studyTaskRemind` POST；单个失败只在该模块显示错误，不拖垮整页。
+- 作业 / 考试按网页的 `pageSize=16` + `totalPage` 翻页，章节测验同样翻页；
+  任务点 `status=0`、`chapter-exam` 用章节测验页作为 Referer，尽量贴近网页请求。
 - `/api/jobs` 列表只返回最近 120 条日志（单任务详情仍为全量），前端轮询在后台标签页降频到 15 秒。
 - 任务历史每个账号最多保留 60 个，避免长期运行后任务看板和内存无限增长。
 - 顶部状态栏显示累计「上游请求」数（`/api/status` 的 `requests`），方便和 Python 看板对比。
