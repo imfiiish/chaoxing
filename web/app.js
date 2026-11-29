@@ -543,7 +543,7 @@ function renderWork(page) {
     let opts = "";
     if (isChoice) {
       opts = (q.options || []).map((o) => {
-        const checked = q.answer && String(q.answer).includes(o.value) ? " checked" : "";
+        const checked = optionSelected(q, o) ? " checked" : "";
         const label = q.type === 3 ? "" : `<b>${esc(o.label || o.value)}.</b> `;
         return `<label class="work-opt"><input type="${q.type === 1 ? "checkbox" : "radio"}" name="q${esc(q.id)}" value="${esc(o.value)}"${checked}${readOnly ? " disabled" : ""}>` +
           `<span>${label}<span class="${font}">${esc(o.text)}</span></span></label>`;
@@ -573,6 +573,21 @@ function closeWork() {
   state.work = null;
   $("#workBody").innerHTML = "";
   $("#workMsg").textContent = "";
+}
+
+// The review page shows the visible label (A/B/C/D) for choice questions and
+// 对/错 for judge questions, while the form submits the option's data value.
+function optionSelected(q, o) {
+  const answer = String(q.answer || "").trim();
+  if (!answer) return false;
+  if (q.type === 3) {
+    return (o.text && answer.includes(o.text)) || answer === o.value;
+  }
+  if (q.type === 0 || q.type === 1) {
+    const label = o.label || "";
+    return label ? answer.includes(label) : answer.includes(o.value);
+  }
+  return answer.includes(o.value);
 }
 
 function collectWorkAnswers() {
