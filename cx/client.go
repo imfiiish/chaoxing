@@ -387,7 +387,7 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 		return &HTTPError{Code: resp.StatusCode, URL: u}
 	}
 	if err := DecodeJSON(body, out); err != nil {
-		return fmt.Errorf("%s 返回非 JSON: %.200s", u, string(body))
+		return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
 	}
 	return nil
 }
@@ -401,7 +401,7 @@ func (c *Client) postJSON(u string, params, form url.Values, referer string, out
 		return &HTTPError{Code: resp.StatusCode, URL: u}
 	}
 	if err := DecodeJSON(body, out); err != nil {
-		return fmt.Errorf("%s 返回非 JSON: %.200s", u, string(body))
+		return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
 	}
 	return nil
 }
@@ -565,6 +565,24 @@ type WorkScore struct {
 	Score      float64 `json:"score"`
 	Status     int     `json:"status"`
 	AllowScore int     `json:"allowScore"`
+}
+
+// UnmarshalJSON tolerates number-or-string values. Some courses return
+// workScore.score as "4.0" while others return 4.0, and a plain float64 field
+// would reject the whole progress-detail response.
+func (w *WorkScore) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Score      any `json:"score"`
+		Status     any `json:"status"`
+		AllowScore any `json:"allowScore"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	w.Score = float64Of(raw.Score)
+	w.Status = int(int64Of(raw.Status))
+	w.AllowScore = int(int64Of(raw.AllowScore))
+	return nil
 }
 
 type VideoTask struct {
@@ -1193,6 +1211,28 @@ func int64Of(v any) int64 {
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
 		return n
+	case bool:
+		if x {
+			return 1
+		}
+	}
+	return 0
+}
+
+func float64Of(v any) float64 {
+	switch x := v.(type) {
+	case json.Number:
+		f, _ := x.Float64()
+		return f
+	case float64:
+		return x
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f
 	case bool:
 		if x {
 			return 1

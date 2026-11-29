@@ -1,6 +1,7 @@
 package cx
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -199,5 +200,23 @@ func TestWorkSubmitURL(t *testing.T) {
 	u = workSubmitURL(page)
 	if !strings.Contains(u, "/mooc-ans/work/other?") || !strings.Contains(u, "ua=pc") {
 		t.Fatalf("absolute path url = %q", u)
+	}
+}
+
+func TestWorkScoreAcceptsStrings(t *testing.T) {
+	var p progressTask
+	if err := json.Unmarshal([]byte(`{"workScore":{"score":"4.0","status":"1","allowScore":"1"}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.WorkScore == nil || p.WorkScore.Score != 4 || p.WorkScore.Status != 1 || p.WorkScore.AllowScore != 1 {
+		t.Fatalf("string workScore = %#v", p.WorkScore)
+	}
+
+	p = progressTask{}
+	if err := json.Unmarshal([]byte(`{"workScore":{"score":5,"status":0,"allowScore":1}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.WorkScore == nil || p.WorkScore.Score != 5 {
+		t.Fatalf("numeric workScore = %#v", p.WorkScore)
 	}
 }
