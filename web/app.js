@@ -328,6 +328,7 @@ function renderCourses() {
 
 async function openCourse(course) {
   state.course = course;
+  state.taskWarning = "";
   $("#detailTitle").textContent = course.courseName || course.name || "课程";
   const acct = accountById(state.accountId);
   $("#detailSub").textContent =
@@ -350,6 +351,7 @@ async function refreshDetail() {
       acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/videos?cpi=${c.cpi}`));
     state.chapters = data.chapters || [];
     state.courseSummary = data.courseSummary || null;
+    state.taskWarning = data.warning || "";
     renderDetail(data.summary || {});
   } catch (e) {
     box.innerHTML = `<div class="msg bad">读取失败：${esc(e.message)}</div>`;
@@ -383,6 +385,9 @@ function renderDetail(summary) {
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
 
   const list = $("#chapterList");
+  const warningNotice = state.taskWarning
+    ? `<div class="msg">${esc(state.taskWarning)}</div>`
+    : "";
   const endedNotice = ended
     ? `<div class="msg">该课程已结束，超星通常会拒绝继续学习；下面的按钮已禁用。</div>`
     : "";
@@ -392,7 +397,7 @@ function renderDetail(summary) {
   }
   const workByJob = new Map();
   state.workByJob = workByJob;
-  list.innerHTML = endedNotice + state.chapters.map((ch) => {
+  list.innerHTML = warningNotice + endedNotice + state.chapters.map((ch) => {
     const videos = (ch.videos || []).map((v) => {
       const isDoc = v.type === "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
@@ -518,6 +523,7 @@ function renderWork(page) {
   if (page.status) meta.push(page.status);
   if (page.questionCount) meta.push(`${page.questionCount} 题`);
   if (page.fullScore) meta.push(`满分 ${page.fullScore}`);
+  if (page.fontDecoded) meta.push("已解码反爬字体");
   $("#workMeta").textContent = meta.join(" · ");
 
   if (page.needsFont && page.fontUrl) {
@@ -527,7 +533,7 @@ function renderWork(page) {
       style.id = "cxSecretFont";
       document.head.appendChild(style);
     }
-    style.textContent = `@font-face{font-family:'cxsecret';src:url(${JSON.stringify(page.fontUrl)}) format('truetype');}`;
+    style.textContent = `@font-face{font-family:'cxsecret';src:url(${JSON.stringify(page.fontUrl)});}`;
   }
 
   const questions = page.questions || [];
@@ -562,9 +568,17 @@ function renderWork(page) {
     </div>`;
   }).join("");
   $("#workSubmit").disabled = readOnly;
-  $("#workHint").textContent = readOnly
+  const hint = [];
+  if (page.fontMissing) {
+    hint.push(`有 ${page.fontMissing} 个字符未能识别，题目里可能还有个别乱码。`);
+  }
+  if (page.fontError) {
+    hint.push(`反爬字体无法自动解码（${page.fontError}），已改用原字体显示。`);
+  }
+  hint.push(readOnly
     ? "该测验当前为只读（已完成或不可作答），仅显示题目和历史答案。"
-    : "提交后服务端会立即判分；未通过可在允许次数内重做。";
+    : "提交后服务端会立即判分；未通过可在允许次数内重做。");
+  $("#workHint").textContent = hint.join(" ");
 }
 
 function closeWork() {

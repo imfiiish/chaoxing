@@ -253,10 +253,37 @@ Question markup uses `.TiMu` / `.Zy_TItle` / `.Zy_ulTop`. Each option has a
 - `data` is the **submitted value**. For randomized choices it is the original
   letter (e.g. visible A = submit C); for judge questions it is `true` / `false`.
 - The span text is only the visible label (A/B/C/D) and must not be submitted.
-- The main page applies the `font-cxsecret` subset font to obfuscate text; keep
-  the embedded `@font-face` and apply it when the review page is unavailable.
-  `selectWorkQuestionYiPiYue` renders the same questions as plain text and is
-  also the review page (previous answer, `marking_dui` / `marking_cuo`, score).
+- The main page applies the `font-cxsecret` subset font to obfuscate text: the
+  HTML carries rare characters (e.g. `夰国夳产党`) and the embedded `@font-face`
+  maps those code points onto the glyphs of the real characters, so the page
+  looks correct but copying yields garbage.
+- The subset font is a Source Han Sans (Noto Sans CJK) subset, so each glyph can
+  be identified by rasterising it and comparing it with a reference CJK font.
+  `cx/font.go` does that on the server and rewrites the question text into plain
+  text (`fontDecoded`, `fontMissing`, `fontError`); the raw `@font-face` is only
+  returned to the browser when decoding is impossible.
+- `selectWorkQuestionYiPiYue` renders the same questions and is also the review
+  page (previous answer, `marking_dui` / `marking_cuo`, score). It is not always
+  plain text - graded pages can carry the same anti-copy font, so decode
+  whenever the page embeds one instead of trusting the review text.
+
+Entry points:
+
+| Situation | URL |
+| --- | --- |
+| numeric `workId` known (progress API) | `GET /mooc-ans/work/doHomeWorkNew?courseId=&workId=&oldWorkId=&jobid=&enc=&cpi=&knowledgeid=&classId=...` |
+| only the hex `workid` (knowledge-point quiz, `worktype=workA`) | `GET /mooc-ans/api/work?api=1&workId=<hex>&jobid=work-<hex>&originJobId=work-<hex>&needRedirect=true&skipHeader=true&knowledgeid=&ktoken=&cpi=&ut=s&clazzId=&enc=&courseid=` |
+
+- The 32-hex id in `mArg.attachments[].property.workid` is the *work uuid*; it is
+  what `oldWorkId` expects and what `work-<uuid>` job ids are built from, but it
+  is not the numeric `workId`.
+- `api/work` 302s to `doHomeWorkNew?...&workId=<numeric>&workAnswerId=<id>`, so
+  the redirect target is both the page to parse and the parameter source for the
+  review request. `ktoken` is mandatory (it comes from `mArg.defaults.ktoken`
+  in `knowledge/cards`); `utenc` (from the study page) is accepted and only
+  needed by some accounts.
+- Knowledge-point quizzes report `workRelationId: 0` in
+  `stat2/task/s/progress/detail`, so `api/work` is the only way in.
 
 Submission form (in addition to the hidden fields above):
 
@@ -275,6 +302,20 @@ and `backUrl`.
 Limitations: image/formula content is reduced to text; captcha
 (`validate status=2`) is not supported; answer correctness is never guessed.
 
+### Progress API rate limit
+
+`stat2/task/s/progress/detail` is paginated by 16 chapters and answers with an
+HTML challenge page ("提示页面") when a course is paged too fast (a 118-chapter
+course is 8 requests). Numbers above 16 for `pageSize` are rejected (empty
+result), so the only options are pacing and caching:
+
+- 200–340ms jitter between pages,
+- retry the failed page with a fresh `pEnc` token (re-read `/study-data/index`),
+  up to 3 attempts with a 1.5/3/4.5s backoff,
+- 20s in-memory cache per course, and the last good list is served (`stale`)
+  for up to 15 minutes when the API is rate limited; `handleAccountVideos` adds
+  a `warning` field in that case.
+
 ## Implementation map
 
 | Capability | Code |
@@ -283,8 +324,11 @@ Limitations: image/formula content is reduced to text; captcha
 | Document task-point submission | `cx/client.go` `MarkDocument` |
 | Document task execution | `cx/watch.go` `completeDocument` |
 | Course completion rate | `cx/client.go` `StuJobInfo` + `main.go` `handleAccountCourses` |
+| Task list pacing / cache / stale fallback | `cx/client.go` `taskPoints` / `TaskPointsCached` |
 | Course task/resource totals | `cx/client.go` `CourseSummary` + `handleAccountVideos` |
 | Quiz/assignment fetch + plain-text merge | `cx/work.go` `FetchWork` |
+| Knowledge-point quiz entry point (`api/work`) | `cx/work.go` `fetchWorkViaAPI` |
+| Anti-copy subset font decoding | `cx/font.go` `decodeWorkFont` / `deobfuscateWork` |
 | Quiz answer normalization + submit | `cx/work.go` `SubmitWork` / `buildWorkSubmitForm` |
 | Quiz API endpoints | `main.go` `handleWorkPage` / `handleWorkSubmit` |
 | Quiz UI | `web/app.js` `openWork` / `renderWork` / `submitWork` |

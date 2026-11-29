@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeDocumentAttachment(t *testing.T) {
@@ -145,5 +146,33 @@ func TestHTMLResponseError(t *testing.T) {
 	err := htmlResponseError("https://example.test/api", []byte(`<html><head><title>安全验证</title></head></html>`))
 	if err == nil || !strings.Contains(err.Error(), "安全验证") || !strings.Contains(err.Error(), "HTML 页面") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestTaskPointsStaleCache(t *testing.T) {
+	c := New("", "") // no credentials: every refetch fails
+	c.storeTasks("1/2/3", []ChapterTasks{{ID: 7, Label: "1.1", Name: "绪论"}})
+
+	ch, stale, err := c.TaskPointsCached(1, 2, 3)
+	if err != nil || stale || len(ch) != 1 || ch[0].ID != 7 {
+		t.Fatalf("fresh cache: chapters=%v stale=%v err=%v", ch, stale, err)
+	}
+
+	// Age the entry past the fresh window but keep it inside the stale window:
+	// the refetch fails, so the cached list must be served with stale=true.
+	c.tasksMu.Lock()
+	entry := c.tasksCache["1/2/3"]
+	entry.at = time.Now().Add(-time.Minute)
+	c.tasksCache["1/2/3"] = entry
+	c.tasksMu.Unlock()
+
+	ch, stale, err = c.TaskPointsCached(1, 2, 3)
+	if err != nil || !stale || len(ch) != 1 {
+		t.Fatalf("stale cache: chapters=%v stale=%v err=%v", ch, stale, err)
+	}
+
+	// A different course has no cache and must surface the failure.
+	if _, _, err := c.TaskPointsCached(1, 2, 4); err == nil {
+		t.Fatal("expected an error without credentials and cache")
 	}
 }

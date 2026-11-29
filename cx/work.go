@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -51,6 +52,9 @@ type WorkPage struct {
 	Questions     []WorkQuestion `json:"questions"`
 	FontURL       string         `json:"fontUrl,omitempty"`
 	NeedsFont     bool           `json:"needsFont"`
+	FontDecoded   bool           `json:"fontDecoded,omitempty"`
+	FontMissing   int            `json:"fontMissing,omitempty"`
+	FontError     string         `json:"fontError,omitempty"`
 	ReadOnly      bool           `json:"readOnly"`
 
 	Fields    map[string]string `json:"-"`
@@ -99,6 +103,7 @@ var (
 	workPageTitleRe   = regexp.MustCompile(`(?is)<title>(.*?)</title>`)
 	workAssistantRe   = regexp.MustCompile(`initAssistantCeyan\('question\d+'\s*,\s*'(\d+)'\s*,\s*'([^']*)'`)
 	workTagRe         = regexp.MustCompile(`(?s)<[^>]*>`)
+	workUtEncRe       = regexp.MustCompile(`utEnc\s*=\s*"([^"]+)"`)
 )
 
 // FetchWork loads a chapter quiz, parses its questions and (when possible)
@@ -109,7 +114,7 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 	if jobID == "" {
 		return nil, errors.New("缺少测验 jobid")
 	}
-	atts, err := c.ChapterAttachments(courseID, clazzID, cpi, chapterID)
+	atts, defaults, err := c.chapterCards(courseID, clazzID, cpi, chapterID)
 	if err != nil {
 		return nil, err
 	}
@@ -127,13 +132,92 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 	if oldWorkID == "" {
 		oldWorkID = strings.TrimPrefix(jobID, "work-")
 	}
-	if workID == 0 {
-		workID = c.lookupWorkRelationID(courseID, clazzID, cpi, jobID)
+	var body []byte
+	var referer string
+	if workID != 0 {
+		body, referer, err = c.fetchWorkDirect(courseID, clazzID, cpi, chapterID, jobID, oldWorkID, workID, att)
+	} else if body, referer, err = c.fetchWorkViaAPI(courseID, clazzID, cpi, chapterID, jobID, oldWorkID, att, defaults); err != nil {
+		// The caller did not know the numeric work id (knowledge-point quizzes
+		// report 0 in the progress API, and callers without a task list have no
+		// id at all). Fall back to resolving it from the progress API.
+		if workID = c.lookupWorkRelationID(courseID, clazzID, cpi, jobID); workID != 0 {
+			body, referer, err = c.fetchWorkDirect(courseID, clazzID, cpi, chapterID, jobID, oldWorkID, workID, att)
+		}
 	}
-	if workID == 0 {
-		return nil, errors.New("缺少测验 workId")
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(string(body), "此作业已被老师删除") {
+		return nil, errors.New("该测验已被老师删除")
 	}
 
+	// The final URL carries the resolved work id (and workAnswerId), so it also
+	// serves as the parameter base for the review request.
+	reviewBase := url.Values{}
+	if u, perr := url.Parse(referer); perr == nil {
+		reviewBase = u.Query()
+		if v := reviewBase.Get("workId"); v != "" {
+			if n, cerr := strconv.ParseInt(v, 10, 64); cerr == nil && n != 0 {
+				workID = n
+			}
+		}
+	}
+	page := parseWorkPage(body)
+	page.JobID = jobID
+	page.WorkID = workID
+	page.ChapterID = chapterID
+	page.Referer = referer
+
+	// The page may already be a review page (redo disabled / graded). Parse it
+	// directly before trying the dedicated review endpoint.
+	if len(page.Questions) == 0 {
+		mergeWorkReview(page, body)
+	}
+
+	// The review page renders the same questions as plain text and may expose
+	// previous answers/scores. It is optional: fall back to the work page.
+	answerID := page.Fields["workAnswerId"]
+	if answerID == "" {
+		answerID = workHiddenValueByID(string(body), "workAnswerId")
+	}
+	if answerID != "" {
+		reviewParams := cloneValues(reviewBase)
+		reviewParams.Set("workAnswerId", answerID)
+		reviewURL := mooc1 + "/mooc-ans/work/selectWorkQuestionYiPiYue"
+		if _, review, rerr := c.get(reviewURL, reviewParams, page.Referer); rerr == nil {
+			mergeWorkReview(page, review)
+		}
+	}
+	if len(page.Questions) == 0 {
+		return nil, workParseError(page, string(body))
+	}
+	if page.SubmitURL == "" {
+		page.ReadOnly = true
+	}
+	// Pages that carry the font-cxsecret @font-face write their Chinese text
+	// with fake characters. Decode them into plain text so the questions can be
+	// read, copied and answered. The class name also shows up on English-only
+	// pages that never embed the font; those are already plain text.
+	if page.FontURL == "" {
+		page.NeedsFont = false
+		for i := range page.Questions {
+			page.Questions[i].Obfuscated = false
+		}
+		return page, nil
+	}
+	if decoded, missing := c.deobfuscateWork(page); decoded {
+		page.FontDecoded = true
+		page.FontMissing = missing
+		return page, nil
+	}
+	// Fall back to rendering with the original font in the browser.
+	page.NeedsFont = true
+	return page, nil
+}
+
+// fetchWorkDirect opens the work page with the numeric work id taken from the
+// progress API.
+func (c *Client) fetchWorkDirect(courseID, clazzID, cpi, chapterID int64, jobID, oldWorkID string, workID int64, att *Attachment) (body []byte, referer string, err error) {
 	params := url.Values{
 		"courseId":     {i64(courseID)},
 		"workId":       {i64(workID)},
@@ -154,51 +238,87 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 		"wMicroNodeId": {"0"},
 	}
 	doURL := mooc1 + "/mooc-ans/work/doHomeWorkNew"
-	referer := "https://mooc1.chaoxing.com/ananas/modules/work/index.html"
-	_, body, err := c.get(doURL, params, referer)
+	ref := "https://mooc1.chaoxing.com/ananas/modules/work/index.html"
+	_, body, err = c.get(doURL, params, ref)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if strings.Contains(string(body), "此作业已被老师删除") {
-		return nil, errors.New("该测验已被老师删除")
-	}
-	page := parseWorkPage(body)
-	page.JobID = jobID
-	page.WorkID = workID
-	page.ChapterID = chapterID
-	page.Referer = doURL + "?" + params.Encode()
+	return body, doURL + "?" + params.Encode(), nil
+}
 
-	// The page may already be a review page (redo disabled / graded). Parse it
-	// directly before trying the dedicated review endpoint.
-	if len(page.Questions) == 0 {
-		mergeWorkReview(page, body)
+// fetchWorkViaAPI opens a work through the ananas module entry point
+// (/mooc-ans/api/work), which resolves the numeric work id and redirects to the
+// real page. Knowledge-point quizzes (worktype=workA) have no numeric work id
+// in the progress API, so this is the only way in.
+func (c *Client) fetchWorkViaAPI(courseID, clazzID, cpi, chapterID int64, jobID, hexWorkID string, att *Attachment, defaults map[string]any) (body []byte, referer string, err error) {
+	workType := strOf(att.Property["worktype"])
+	params := url.Values{
+		"api":          {"1"},
+		"workId":       {hexWorkID},
+		"jobid":        {jobID},
+		"originJobId":  {jobID},
+		"needRedirect": {"true"},
+		"skipHeader":   {"true"},
+		"knowledgeid":  {i64(chapterID)},
+		"cpi":          {i64(cpi)},
+		"ut":           {"s"},
+		"clazzId":      {i64(clazzID)},
+		"type":         {""},
+		"enc":          {att.Enc},
+		"mooc2":        {"1"},
+		"courseid":     {i64(courseID)},
 	}
-
-	// The review page renders the same questions as plain text and may expose
-	// previous answers/scores. It is optional: fall back to the work page.
-	answerID := page.Fields["workAnswerId"]
-	if answerID == "" {
-		answerID = workHiddenValueByID(string(body), "workAnswerId")
+	if workType == "workB" {
+		params.Set("type", "b")
 	}
-	if answerID != "" {
-		reviewParams := cloneValues(params)
-		reviewParams.Set("workAnswerId", answerID)
-		reviewURL := mooc1 + "/mooc-ans/work/selectWorkQuestionYiPiYue"
-		if _, review, rerr := c.get(reviewURL, reviewParams, page.Referer); rerr == nil {
-			mergeWorkReview(page, review)
+	if kt := strOf(defaults["ktoken"]); kt != "" {
+		params.Set("ktoken", kt)
+	}
+	apiURL := mooc1 + "/mooc-ans/api/work"
+	ref := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
+	resp, body, err := c.get(apiURL, params, ref)
+	if err != nil {
+		return nil, "", err
+	}
+	// Most accounts do not need the page's utEnc token, but a rejected request
+	// is cheap to retry with it.
+	if !workPageReached(resp, body) {
+		if ut := c.studyUtEnc(ref); ut != "" {
+			params.Set("utenc", ut)
+			if resp, body, err = c.get(apiURL, params, ref); err != nil {
+				return nil, "", err
+			}
 		}
 	}
-	if len(page.Questions) == 0 {
-		return nil, workParseError(page, string(body))
+	if !workPageReached(resp, body) {
+		return nil, "", fmt.Errorf("打开测验失败（HTTP %d）：该测验可能已截止、没有权限或需要验证", resp.StatusCode)
 	}
-	if page.SubmitURL == "" {
-		page.ReadOnly = true
+	return body, resp.Request.URL.String(), nil
+}
+
+// workPageReached reports whether an api/work response is the real work page
+// rather than a challenge or error page.
+func workPageReached(resp *http.Response, body []byte) bool {
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		return false
 	}
-	recomputeWorkFont(page)
-	if !page.NeedsFont {
-		page.FontURL = ""
+	if strings.Contains(resp.Request.URL.Path, "doHomeWorkNew") {
+		return true
 	}
-	return page, nil
+	s := string(body)
+	return strings.Contains(s, "answerwqbid") || strings.Contains(s, "addStudentWorkNewWeb")
+}
+
+// studyUtEnc returns the utEnc token embedded in a chapter study page.
+func (c *Client) studyUtEnc(studyURL string) string {
+	_, page, err := c.get(studyURL, nil, "https://i.chaoxing.com/base")
+	if err != nil {
+		return ""
+	}
+	if m := workUtEncRe.FindSubmatch(page); len(m) > 1 {
+		return string(m[1])
+	}
+	return ""
 }
 
 func (c *Client) lookupWorkRelationID(courseID, clazzID, cpi int64, jobID string) int64 {

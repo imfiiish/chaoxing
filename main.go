@@ -190,7 +190,7 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少课程参数")
 		return
 	}
-	chapters, err := acct.client.TaskPoints(courseID, clazzID, cpi)
+	chapters, stale, err := acct.client.TaskPointsCached(courseID, clazzID, cpi)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
@@ -256,14 +256,18 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 	if cs, err := acct.client.CourseSummary(courseID, clazzID, cpi); err == nil {
 		courseSummary = cs
 	}
-	writeJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"chapters": out,
 		"summary": map[string]any{
 			"finished": finished, "total": total,
 			"workFinished": workFinished, "workTotal": workTotal,
 		},
 		"courseSummary": courseSummary,
-	})
+	}
+	if stale {
+		resp["warning"] = "超星暂时限制了进度接口（风控验证），下面是上次成功读取的数据，可稍后刷新重试。"
+	}
+	writeJSON(w, 200, resp)
 }
 
 // isWorkTask reports whether a progress item is a chapter quiz/assignment.

@@ -52,6 +52,10 @@ var ErrAuth = errors.New("需要重新登录")
 // ErrChapterLocked means the chapter is gated behind a previous task/quiz.
 var ErrChapterLocked = errors.New("章节未开放")
 
+// ErrAntiBot means Chaoxing answered a JSON API with an HTML challenge page
+// instead of data, i.e. the session/IP got rate limited ("提示页面").
+var ErrAntiBot = errors.New("超星暂时限制了这个接口（风控验证）")
+
 // HTTPError is returned for non-2xx responses.
 type HTTPError struct {
 	Code int
@@ -76,7 +80,22 @@ type Client struct {
 	me        *Me
 	loggedAt  time.Time
 	logout    bool
+
+	tasksMu    sync.Mutex
+	tasksCache map[string]taskCacheEntry
 }
+
+// taskCacheEntry keeps the last chapter/task list of one course so the UI
+// survives Chaoxing's rate limiting and repeated course opens.
+type taskCacheEntry struct {
+	at       time.Time
+	chapters []ChapterTasks
+}
+
+const (
+	taskCacheTTL   = 20 * time.Second
+	taskCacheStale = 15 * time.Minute
+)
 
 type Me struct {
 	UID       string `json:"uid"`
@@ -428,7 +447,7 @@ func htmlResponseError(u string, body []byte) error {
 	if hint == "" {
 		hint = "HTML 页面"
 	}
-	return fmt.Errorf("%s 返回 HTML 页面（可能触发风控或需要验证，请稍后重试）: %s", u, hint)
+	return fmt.Errorf("%w: %s 返回 HTML 页面（可能触发风控或需要验证）: %s；等 1-2 分钟再试通常就恢复了", ErrAntiBot, u, hint)
 }
 
 func zeroValue(out any) {
@@ -769,14 +788,59 @@ func (t progressTask) videoTask(chapterID int64) VideoTask {
 }
 
 func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
-	ctx, err := c.StatContext(courseID, clazzID, cpi)
-	if err != nil {
-		return nil, err
+	chapters, _, err := c.TaskPointsCached(courseID, clazzID, cpi)
+	return chapters, err
+}
+
+// TaskPointsCached is TaskPoints with a short-lived cache. Recent results are
+// reused as-is; when the progress API gets rate limited, the last good result
+// is served with stale=true instead of failing outright.
+func (c *Client) TaskPointsCached(courseID, clazzID, cpi int64) (chapters []ChapterTasks, stale bool, err error) {
+	key := fmt.Sprintf("%d/%d/%d", courseID, clazzID, cpi)
+	if entry, ok := c.cachedTasks(key, taskCacheTTL); ok {
+		return entry, false, nil
 	}
-	penc := ctx.JobEnc
-	if penc == "" {
-		penc = ctx.PEnc
+	chapters, err = c.taskPoints(courseID, clazzID, cpi)
+	if err == nil {
+		c.storeTasks(key, chapters)
+		return chapters, false, nil
 	}
+	if entry, ok := c.cachedTasks(key, taskCacheStale); ok {
+		return entry, true, nil
+	}
+	return nil, false, err
+}
+
+func (c *Client) cachedTasks(key string, ttl time.Duration) ([]ChapterTasks, bool) {
+	c.tasksMu.Lock()
+	defer c.tasksMu.Unlock()
+	entry, ok := c.tasksCache[key]
+	if !ok || time.Since(entry.at) > ttl {
+		return nil, false
+	}
+	return entry.chapters, true
+}
+
+func (c *Client) storeTasks(key string, chapters []ChapterTasks) {
+	c.tasksMu.Lock()
+	defer c.tasksMu.Unlock()
+	if c.tasksCache == nil {
+		c.tasksCache = map[string]taskCacheEntry{}
+	}
+	c.tasksCache[key] = taskCacheEntry{at: time.Now(), chapters: chapters}
+}
+
+// taskPoints walks the paginated progress API. Chaoxing serves an HTML
+// challenge page when it is hit too fast, so a failed page is retried with a
+// fresh stat2 token instead of restarting the whole course.
+func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
+	var (
+		penc    string
+		referer string
+		retries int
+		lastErr error
+	)
+	const maxRetries = 3
 	type progressChapter struct {
 		ID              int64          `json:"id"`
 		Label           string         `json:"label"`
@@ -796,10 +860,25 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 	var out []ChapterTasks
 	totalPage := 1
 	for p := 1; p <= totalPage && p <= 30; p++ {
-		// Space out paginated requests a little; Chaoxing starts serving an
-		// HTML challenge page when progress/detail is hit in a tight burst.
-		if p > 1 {
-			time.Sleep(200 * time.Millisecond)
+		if referer == "" {
+			ctx, err := c.StatContext(courseID, clazzID, cpi)
+			if err != nil {
+				if !errors.Is(err, ErrAntiBot) || retries >= maxRetries {
+					return nil, err
+				}
+				retries++
+				statRetryPause(retries)
+				continue
+			}
+			penc = ctx.JobEnc
+			if penc == "" {
+				penc = ctx.PEnc
+			}
+			referer = ctx.Page
+		}
+		// Space out requests: a tight burst is what triggers the challenge page.
+		if p > 1 && retries == 0 {
+			time.Sleep(200*time.Millisecond + time.Duration(p%3)*70*time.Millisecond)
 		}
 		var pg page
 		params := url.Values{
@@ -812,9 +891,28 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 			"pageSize": {"16"},
 			"status":   {""},
 		}
-		if err := c.getJSON(statAPI+"/task/s/progress/detail", params, ctx.Page, &pg); err != nil {
+		resp, body, err := c.get(statAPI+"/task/s/progress/detail", params, referer)
+		switch {
+		case err != nil:
 			return nil, err
+		case resp.StatusCode < 200 || resp.StatusCode >= 300:
+			return nil, &HTTPError{Code: resp.StatusCode, URL: statAPI + "/task/s/progress/detail"}
+		case looksLikeHTML(body):
+			lastErr = htmlResponseError(statAPI+"/task/s/progress/detail", body)
+			if retries >= maxRetries {
+				return nil, lastErr
+			}
+			retries++
+			referer = "" // force a fresh StatContext token on the next attempt
+			statRetryPause(retries)
+			p-- // retry the same page
+			continue
 		}
+		zeroValue(&pg)
+		if err := DecodeJSON(body, &pg); err != nil {
+			return nil, fmt.Errorf("%s 返回非 JSON: %v; %.200s", statAPI+"/task/s/progress/detail", err, string(body))
+		}
+		retries = 0
 		totalPage = pg.Data.PageInfo.TotalPage
 		if totalPage < 1 {
 			totalPage = 1
@@ -837,6 +935,17 @@ func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		}
 	}
 	return out, nil
+}
+
+// statRetryPause is the backoff between attempts of a rate limited progress
+// request. Deliberately short: the caller has a cached task list to fall back
+// on, and hammering the endpoint only extends the timeout.
+func statRetryPause(attempt int) {
+	delay := time.Duration(attempt) * 1500 * time.Millisecond
+	if delay > 5*time.Second {
+		delay = 5 * time.Second
+	}
+	time.Sleep(delay)
 }
 
 // --------------------------------------------------------- data: attachments
@@ -868,6 +977,14 @@ func (a Attachment) Passed() bool { return a.IsPassed != nil && *a.IsPassed }
 // ChapterAttachments fetches every card in a chapter and returns the
 // attachments found in mArg.
 func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]Attachment, error) {
+	atts, _, err := c.chapterCards(courseID, clazzID, cpi, chapterID)
+	return atts, err
+}
+
+// chapterCards returns the chapter's attachments together with the mArg
+// `defaults` block (ktoken, clazzId, cpi, courseid, ...), which the work module
+// needs to open a knowledge-point quiz.
+func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attachment, map[string]any, error) {
 	studyURL := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
 	resp, body, err := c.get(
 		mooc1+"/mooc-ans/mycourse/studentstudyAjax",
@@ -880,7 +997,7 @@ func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]
 		studyURL,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_ = resp
 	cardCount := 0
@@ -896,6 +1013,7 @@ func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]
 		cardCount = 16
 	}
 	var out []Attachment
+	var defaults map[string]any
 	seen := map[string]bool{}
 	for num := 0; num < cardCount; num++ {
 		params := url.Values{
@@ -912,14 +1030,19 @@ func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]
 		}
 		_, page, err := c.get(mooc1+"/mooc-ans/knowledge/cards", params, studyURL)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if strings.Contains(string(page), "章节未开放") {
-			return nil, ErrChapterLocked
+			return nil, nil, ErrChapterLocked
 		}
 		arg := extractJSONAfter(string(page), "mArg = {")
 		if arg == nil {
 			continue
+		}
+		if defaults == nil {
+			if d, ok := arg["defaults"].(map[string]any); ok {
+				defaults = d
+			}
 		}
 		raw, _ := arg["attachments"].([]any)
 		for _, item := range raw {
@@ -939,7 +1062,7 @@ func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]
 			out = append(out, a)
 		}
 	}
-	return out, nil
+	return out, defaults, nil
 }
 
 func normalizeAttachment(m map[string]any, card int) Attachment {

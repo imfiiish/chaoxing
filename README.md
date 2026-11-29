@@ -52,6 +52,7 @@ cd chaoxing
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
 | 章节测验作答 | 单独列出章节测验 / 作业，显示状态与得分；可在线读题、手动选择答案并提交判分（不猜答案） |
+| 反爬字体解码 | 章节测验的题目文字用子集字体混淆，服务端按字形比对自动还原成明文，可直接阅读 / 复制 / 交给 AI |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
 | 自动刷任务点 | 视频 + 文档：单个 / 单章 / 整门课；默认 3 路并发、可调到 6 路；后台任务、可停止 |
 | 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
@@ -112,6 +113,14 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 - 已结束课程（课程状态 `state != 0`）通常不允许继续学习，网页会禁用刷课按钮；
   强行调用接口一般会得到 403。
 - 观看时长和任务点状态在服务端有延迟，任务结束不一定立刻变「已完成」，可稍后刷新。
+- 进度接口 `stat2-ans.chaoxing.com/stat2/task/s/progress/detail` 有频率限制：
+  短时间内翻太多页（长课程一页 16 章，118 章就是 8 页）会返回一个 HTML「提示页面」，
+  也就是控制台里的「返回 HTML 页面（可能触发风控或需要验证）」。处理方式：
+  1. 分页之间加 200–340ms 抖动，不再连发；
+  2. 单页失败时刷新 `study-data/index` 的 token（`pEnc`）后重试同一页，最多 3 次，退避 1.5s/3s/4.5s；
+  3. 20 秒内的重复读取直接用内存缓存（同课程重复点开只发一轮请求）；
+  4. 被限流时退回到上一次成功的数据，并在界面顶部提示「超星暂时限制了进度接口」，
+     而不是直接报错。冷却 1–2 分钟后自动恢复正常（接口失败不会弹掉登录态）。
 
 ## 配置
 
@@ -120,6 +129,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | `CX_ACCOUNTS` | 空 | 首次启动时导入的账号，`手机号:密码,手机号:密码` |
 | `CX_PHONE` / `CX_PASSWORD` | 空 | 兼容旧版单账号写法 |
 | `PORT` | `8090` | HTTP 端口 |
+| `CX_CXSECRET_FONT` | 空 | 解码章节测验反爬字体用的参照字体，默认自动查找 Noto Sans CJK / 思源黑体 |
 
 `accounts.json` 保存所有账号（含密码，权限 `0600`），已被 `.gitignore` 忽略。
 
@@ -143,7 +153,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频 / 文档任务点 + 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/attachments?cpi=&chapterId=` | 章节资源（调试） |
-| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | 读取测验题目（明文/字体回退） |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | 读取测验题目（反爬字体自动解码，失败则回退原字体渲染） |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"题目id":"A"}}` 提交测验 |
 | POST | `/api/accounts/{id}/jobs` | 为该账号启动刷课任务 |
 | GET | `/api/jobs` | 所有账号的任务 |
@@ -174,9 +184,27 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 
 ### 章节测验作答
 
-- 测验主页面 `doHomeWorkNew` 的题干/选项用子集字体反爬。提交时先请求
-  `selectWorkQuestionYiPiYue` 取同一份题目的明文并合并；如果拿不到明文，
-  则把页面内嵌的 `@font-face` 返回给前端用原字体渲染。
+- 测验主页面 `doHomeWorkNew` 的题干/选项用子集字体反爬：页面文字里是
+  `夰国夳产党` 这类生僻字，`@font-face` 再把这些码位画成真字的字形，
+  所以人眼看着正常、复制出来却是乱码。
+- 现在由服务端直接解码：取出页面内嵌的 `font-cxsecret` 字体，把每个字形
+  渲染成位图，与本机的思源黑体 / Noto Sans CJK（同为 Adobe Source Han Sans
+  字形）逐字比对，得到「假字 → 真字」映射后改写题干和选项，接口直接返回
+  明文；`fontDecoded` / `fontMissing` 告诉前端解出了多少。
+- 只接受「足够像且明显好于第二名」的匹配，识别不了的字符保持原样并计入
+  `fontMissing`（通常一页 0–2 个，属于 Chaoxing 用了旧版字形的情况）。
+- 参考字体默认在本机查找（`NotoSansCJK-*.ttc` / `SourceHanSans*`），也可以用
+  `CX_CXSECRET_FONT=/path/to/font.ttc` 指定；找不到参考字体时会退回旧行为：
+  把 `@font-face` 返回给前端用原字体渲染（看着正常，但复制仍是乱码）。
+- 提交时先请求 `selectWorkQuestionYiPiYue` 取同一份题目的明文并合并；注意
+  「已批阅」页面有时同样带反爬字体，所以只要页面里有字体就一律解码。
+- 知识点里挂的测验（卡片 `worktype` 为 `workA`）在进度接口里
+  `workRelationId` 恒为 `0`，只有 `workid` 这个 32 位十六进制串。这类测验要
+  先走 `mooc-ans/api/work?api=1&workId=<hex>&needRedirect=true&ktoken=...`
+  （`ktoken` 来自章节卡片 `mArg.defaults`），服务端 302 到真正的
+  `doHomeWorkNew?...&workId=<数字>` 页面，从跳转后的 URL 里就能拿到数字
+  workId 和 `workAnswerId`。号码未知时统一先试这条路，失败再回退到统计接口
+  查 workId，因此打开测验不再需要扫全课程进度。
 - 提交前调用 `work/validate`（`status=3` 才可提交），再 POST
   `addStudentWorkNewWeb`，表单里带 `answer{题目id}`、`answertype{题目id}`、
   `answerwqbid`（所有题目 id 逗号分隔）。
