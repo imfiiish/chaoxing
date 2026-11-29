@@ -63,6 +63,38 @@ type JobSnapshot struct {
 	Total     int        `json:"total"`
 }
 
+// insert adds the job after checking, atomically, that no other active job
+// already covers one of its target videos. This makes repeated clicks on
+// "刷这个" / "刷本章" idempotent instead of spawning duplicate heartbeat streams.
+func (m *Manager) insert(job *Job, targets map[string]bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, id := range m.order {
+		other := m.jobs[id]
+		other.mu.Lock()
+		active := other.running || other.queued
+		conflict := false
+		if active {
+			for _, v := range other.videos {
+				if v.Status != "pending" && v.Status != "running" {
+					continue
+				}
+				if targets[v.JobID] {
+					conflict = true
+					break
+				}
+			}
+		}
+		other.mu.Unlock()
+		if conflict {
+			return fmt.Errorf("%w（任务 %s）", ErrJobConflict, other.ID)
+		}
+	}
+	m.jobs[job.ID] = job
+	m.order = append([]string{job.ID}, m.order...)
+	return nil
+}
+
 func (j *Job) log(format string, args ...any) {
 	line := LogLine{At: time.Now().Format("15:04:05"), Text: fmt.Sprintf(format, args...)}
 	j.mu.Lock()
@@ -91,6 +123,9 @@ func (j *Job) snapshot() JobSnapshot {
 		Queued: j.queued, Error: j.err, Videos: vids, Logs: logs, Done: done, Total: len(vids),
 	}
 }
+
+// ErrJobConflict means another active job already covers the same videos.
+var ErrJobConflict = errors.New("已有任务正在处理这些视频")
 
 // Manager owns every running watch job.
 const maxAccountConcurrency = 8
@@ -181,6 +216,15 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	if len(videos) == 0 {
 		return nil, errors.New("没有需要刷的视频任务")
 	}
+	targets := map[string]bool{}
+	for _, v := range videos {
+		if v.Status != "skipped" {
+			targets[v.JobID] = true
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("这些视频都已完成，无需再刷")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	job := &Job{
@@ -192,19 +236,17 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		ClazzID:   course.ClazzID,
 		Cpi:       course.Cpi,
 		queued:    false,
+		running:   true, // active from the moment it is inserted
 		cancel:    cancel,
 		videos:    videos,
 	}
 	job.log("创建任务：%s，共 %d 个视频，并发 %d", job.Title, len(videos), opts.Concurrency)
-	m.mu.Lock()
-	m.jobs[job.ID] = job
-	m.order = append([]string{job.ID}, m.order...)
-	m.mu.Unlock()
+	if err := m.insert(job, targets); err != nil {
+		cancel()
+		return nil, err
+	}
 
 	go func() {
-		job.mu.Lock()
-		job.running = true
-		job.mu.Unlock()
 		job.log("任务开始")
 		runJob(ctx, c, course, job, opts.Interval, opts.Concurrency, m.sem)
 		job.mu.Lock()

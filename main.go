@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -324,6 +325,10 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		Concurrency: req.Concurrency,
 	})
 	if err != nil {
+		if errors.Is(err, cx.ErrJobConflict) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 502, err.Error())
 		return
 	}

@@ -8,6 +8,7 @@ const state = {
   chapters: [],
   jobs: [],
   jobFilter: "",
+  starting: false,
   pollTimer: null,
   lastRunning: false,
 };
@@ -370,7 +371,7 @@ function renderDetail(summary) {
       const action = v.finished
         ? `<button class="tiny ghost" disabled>已完成</button>`
         : ended
-          ? `<button class="tiny ghost" disabled>课程已结束</button>`
+          ? `<button class="tiny ghost" disabled>已结束</button>`
           : `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`;
       return `<div class="video">
         <div class="vname">
@@ -431,7 +432,7 @@ function targetAccounts(batch) {
 
 async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
   const c = state.course;
-  if (!c) return;
+  if (!c || state.starting) return;
   const ids = targetAccounts(batch);
   if (!ids.length) {
     alert("没有可用的账号，请先登录。");
@@ -441,28 +442,33 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
     const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 3} 个视频/账号。继续？`);
     if (!ok) return;
   }
-  const interval = Number($("#interval").value) || 60;
-  const concurrency = Number($("#concurrency").value) || 3;
-  const body = {
-    courseId: c.courseId,
-    clazzId: c.clazzId,
-    cpi: c.cpi,
-    courseName: c.courseName || c.name || "",
-    interval,
-    concurrency,
-    chapterId,
-    jobIds,
-    autoResolve: batch,
-  };
-  const results = await Promise.allSettled(ids.map((id) =>
-    api(acctPath(id, "/jobs"), { method: "POST", body: JSON.stringify(body) })));
-  const failed = results
-    .map((r, i) => r.status === "rejected" ? `${accountLabel(ids[i])}：${r.reason.message}` : "")
-    .filter(Boolean);
-  if (failed.length) alert("部分账号启动失败：\n" + failed.join("\n"));
-  await refreshAccounts();
-  await poll(true);
-  scrollJobs();
+  state.starting = true;
+  try {
+    const interval = Number($("#interval").value) || 60;
+    const concurrency = Number($("#concurrency").value) || 3;
+    const body = {
+      courseId: c.courseId,
+      clazzId: c.clazzId,
+      cpi: c.cpi,
+      courseName: c.courseName || c.name || "",
+      interval,
+      concurrency,
+      chapterId,
+      jobIds,
+      autoResolve: batch,
+    };
+    const results = await Promise.allSettled(ids.map((id) =>
+      api(acctPath(id, "/jobs"), { method: "POST", body: JSON.stringify(body) })));
+    const failed = results
+      .map((r, i) => r.status === "rejected" ? `${accountLabel(ids[i])}：${r.reason.message}` : "")
+      .filter(Boolean);
+    if (failed.length) alert("部分账号启动失败：\n" + failed.join("\n"));
+    await refreshAccounts();
+    await poll(true);
+    scrollJobs();
+  } finally {
+    state.starting = false;
+  }
 }
 
 function scrollJobs() {
