@@ -11,10 +11,11 @@ import (
 	"time"
 )
 
-// VideoJob is one video inside a watch job.
+// VideoJob is one task point (video or document) inside a watch job.
 type VideoJob struct {
 	ChapterID   int64  `json:"chapterId"`
 	ChapterName string `json:"chapterName"`
+	Type        string `json:"type"` // 视频|文档
 	Name        string `json:"name"`
 	JobID       string `json:"jobId"`
 	Duration    int    `json:"duration"`
@@ -185,7 +186,11 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 			continue
 		}
 		for _, t := range ch.Tasks {
-			if t.Type != "视频" && t.Type != "" {
+			typ := t.Type
+			if typ == "" {
+				typ = "视频"
+			}
+			if typ != "视频" && typ != "文档" {
 				continue
 			}
 			if len(wanted) > 0 && !wanted[t.JobID] {
@@ -200,6 +205,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 			v := &VideoJob{
 				ChapterID:   ch.ID,
 				ChapterName: ch.CombineName,
+				Type:        typ,
 				Name:        t.Name,
 				JobID:       t.JobID,
 				WatchTime:   t.WatchTime,
@@ -214,7 +220,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		}
 	}
 	if len(videos) == 0 {
-		return nil, errors.New("没有需要刷的视频任务")
+		return nil, errors.New("没有需要完成的任务点")
 	}
 	targets := map[string]bool{}
 	for _, v := range videos {
@@ -223,7 +229,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		}
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("这些视频都已完成，无需再刷")
+		return nil, errors.New("这些任务点都已完成，无需再刷")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -240,7 +246,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		cancel:    cancel,
 		videos:    videos,
 	}
-	job.log("创建任务：%s，共 %d 个视频，并发 %d", job.Title, len(videos), opts.Concurrency)
+	job.log("创建任务：%s，共 %d 个任务点，并发 %d", job.Title, len(videos), opts.Concurrency)
 	if err := m.insert(job, targets); err != nil {
 		cancel()
 		return nil, err
@@ -296,11 +302,15 @@ func runJob(ctx context.Context, c *Client, course Course, job *Job, interval ti
 				}
 				v.Status = "running"
 				job.mu.Unlock()
-				job.log("[%d/%d] %s", i+1, total, shortName(v.Name))
+				job.log("[%d/%d] %s %s", i+1, total, v.Type, shortName(v.Name))
+				runOne := watchOne
+				if v.Type == "文档" {
+					runOne = completeDocument
+				}
 				var passed bool
 				var err error
 				for attempt := 1; attempt <= 3; attempt++ {
-					passed, err = watchOne(ctx, c, course, job, v, interval, sem, job.log)
+					passed, err = runOne(ctx, c, course, job, v, interval, sem, job.log)
 					if passed || errors.Is(err, ErrChapterLocked) ||
 						errors.Is(err, context.Canceled) || ctx.Err() != nil {
 						break
@@ -520,6 +530,47 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 			return false, context.Canceled
 		}
 	}
+}
+
+// completeDocument finishes a document task point with a single job/document
+// request. jtoken comes from the chapter's mArg attachment.
+func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return false, context.Canceled
+	}
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		a := &atts[i]
+		if a.JobID == v.JobID {
+			att = a
+			break
+		}
+	}
+	if att == nil {
+		return false, errors.New("未找到文档资源（可能需要在学习页手动打开）")
+	}
+	if att.Passed() {
+		return true, nil
+	}
+	if att.JToken == "" {
+		return false, errors.New("文档缺少 jtoken（可能需要在学习页手动打开一次）")
+	}
+	name := att.Name
+	if name == "" {
+		name = v.Name
+	}
+	logf("  提交文档任务：%s", shortName(name))
+	if err := c.MarkDocument(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken); err != nil {
+		return false, fmt.Errorf("提交文档任务失败: %w", err)
+	}
+	return true, nil
 }
 
 func sendLogWithRecovery(ctx context.Context, c *Client, p VideoLogParams, logf func(string, ...any)) (*VideoLogResult, error) {

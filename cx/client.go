@@ -31,9 +31,11 @@ const (
 
 	moocAPI  = "https://mooc1-api.chaoxing.com"
 	mooc1    = "https://mooc1.chaoxing.com"
+	mooc2ans = "https://mooc2-ans.chaoxing.com"
 	stat     = "https://stat2-ans.chaoxing.com"
 	statAPI  = stat + "/stat2"
 	videoRef = mooc1 + "/ananas/modules/video/index.html?v=2026-1113-2201"
+	pdfRef   = mooc1 + "/ananas/modules/pdf/index.html"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -97,6 +99,11 @@ type Course struct {
 	State        int    `json:"state"`
 	RoleType     any    `json:"roleType"`
 	BelongSchool any    `json:"belongSchool"`
+
+	// Filled by StuJobInfo for in-progress courses.
+	JobCount       int     `json:"jobCount"`
+	JobFinishCount int     `json:"jobFinishCount"`
+	JobRate        float64 `json:"jobRate"`
 }
 
 func newHTTPClient() *http.Client {
@@ -400,6 +407,55 @@ func (c *Client) postJSON(u string, params, form url.Values, referer string, out
 
 // ---------------------------------------------------------------- data: list
 
+// CourseJobInfo is the task-point completion summary returned by
+// mooc2-ans/mycourse/stu-job-info.
+type CourseJobInfo struct {
+	ClazzID        int64   `json:"clazzId"`
+	JobCount       int     `json:"jobCount"`
+	JobFinishCount int     `json:"jobFinishCount"`
+	JobRate        float64 `json:"jobRate"`
+}
+
+// StuJobInfo fetches task-point completion for many courses in one request.
+// The endpoint only covers in-progress courses; ended courses are omitted.
+func (c *Client) StuJobInfo(courses []Course) (map[int64]CourseJobInfo, error) {
+	seen := map[int64]bool{}
+	parts := make([]string, 0, len(courses))
+	for _, course := range courses {
+		if course.ClazzID == 0 || course.Cpi == 0 || seen[course.ClazzID] {
+			continue
+		}
+		seen[course.ClazzID] = true
+		parts = append(parts, fmt.Sprintf("%d_%d", course.ClazzID, course.Cpi))
+	}
+	out := map[int64]CourseJobInfo{}
+	if len(parts) == 0 {
+		return out, nil
+	}
+	var payload struct {
+		JobArray []struct {
+			ClazzID        int64   `json:"clazzId"`
+			JobCount       int     `json:"jobCount"`
+			JobFinishCount int     `json:"jobFinishCount"`
+			JobRate        float64 `json:"jobRate"`
+		} `json:"jobArray"`
+	}
+	params := url.Values{"clazzPersonStr": {strings.Join(parts, ",")}}
+	if err := c.getJSON(mooc2ans+"/mooc2-ans/mycourse/stu-job-info", params,
+		"https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction", &payload); err != nil {
+		return nil, err
+	}
+	for _, j := range payload.JobArray {
+		out[j.ClazzID] = CourseJobInfo{
+			ClazzID:        j.ClazzID,
+			JobCount:       j.JobCount,
+			JobFinishCount: j.JobFinishCount,
+			JobRate:        j.JobRate,
+		}
+	}
+	return out, nil
+}
+
 func (c *Client) Courses() ([]Course, error) {
 	var payload struct {
 		ChannelList []struct {
@@ -461,6 +517,14 @@ type StatContext struct {
 	Context string
 }
 
+// CourseSummary is the task/resource overview shown on the course detail page.
+type CourseSummary struct {
+	TotalResources int    `json:"totalResources"`
+	TotalTasks     int    `json:"totalTasks"`
+	CompletedTasks int    `json:"completedTasks"`
+	Enc            string `json:"-"`
+}
+
 func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error) {
 	params := url.Values{
 		"courseid": {i64(courseID)},
@@ -516,6 +580,50 @@ type ChapterTasks struct {
 	CombineName     string      `json:"combineName"`
 	CompletePercent float64     `json:"completePercent"`
 	Tasks           []VideoTask `json:"tasks"`
+}
+
+var (
+	taskSummaryRe = regexp.MustCompile(`(?s)共\s*(\d+)\s*个学习资源.*?<span>\s*(\d+)\s*</span>\s*个任务点.*?<span>\s*(\d+)\s*</span>\s*个已完成`)
+	taskEncRe     = regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`)
+)
+
+// CourseSummary reads the task/resource totals and the course `enc` from the
+// stat2 task page. It is used by the course detail header.
+func (c *Client) CourseSummary(courseID, clazzID, cpi int64) (*CourseSummary, error) {
+	ctx, err := c.StatContext(courseID, clazzID, cpi)
+	if err != nil {
+		return nil, err
+	}
+	return c.taskSummary(courseID, clazzID, cpi, ctx)
+}
+
+func (c *Client) taskSummary(courseID, clazzID, cpi int64, ctx *StatContext) (*CourseSummary, error) {
+	penc := ctx.JobEnc
+	if penc == "" {
+		penc = ctx.PEnc
+	}
+	params := url.Values{
+		"courseid": {i64(courseID)},
+		"cpi":      {i64(cpi)},
+		"clazzid":  {i64(clazzID)},
+		"ut":       {"s"},
+		"pEnc":     {penc},
+	}
+	_, body, err := c.get(statAPI+"/task/s/index", params, ctx.Page)
+	if err != nil {
+		return nil, err
+	}
+	html := string(body)
+	out := &CourseSummary{}
+	if m := taskEncRe.FindStringSubmatch(html); len(m) > 1 {
+		out.Enc = m[1]
+	}
+	if m := taskSummaryRe.FindStringSubmatch(html); len(m) > 3 {
+		out.TotalResources, _ = strconv.Atoi(m[1])
+		out.TotalTasks, _ = strconv.Atoi(m[2])
+		out.CompletedTasks, _ = strconv.Atoi(m[3])
+	}
+	return out, nil
 }
 
 func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
@@ -649,6 +757,9 @@ type Attachment struct {
 	IsPassed            *bool          `json:"isPassed"`
 	Mid                 string         `json:"mid"`
 	RT                  string         `json:"rt"`
+	JToken              string         `json:"jtoken"`
+	Enc                 string         `json:"enc"`
+	PageNum             int            `json:"pageNum"`
 	Card                int            `json:"card"`
 	Module              string         `json:"module"`
 	Property            map[string]any `json:"-"`
@@ -745,6 +856,8 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		VideoFaceCaptureEnc: strOf(m["videoFaceCaptureEnc"]),
 		PlayTime:            int64Of(m["playTime"]),
 		Mid:                 strOf(m["mid"]),
+		JToken:              strOf(m["jtoken"]),
+		Enc:                 strOf(m["enc"]),
 		Card:                card,
 		Property:            prop,
 	}
@@ -767,6 +880,9 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		}
 		if a.Module == "" {
 			a.Module = strOf(prop["module"])
+		}
+		if a.PageNum == 0 {
+			a.PageNum = int(int64Of(prop["pagenum"]))
 		}
 	}
 	if a.Name == "" {
@@ -806,25 +922,40 @@ func (c *Client) StudyPageURL(courseID, clazzID, cpi, chapterID int64) string {
 }
 
 func (c *Client) courseEnc(courseID, clazzID, cpi int64, ctx *StatContext) string {
-	penc := ctx.JobEnc
-	if penc == "" {
-		penc = ctx.PEnc
-	}
-	params := url.Values{
-		"courseid": {i64(courseID)},
-		"cpi":      {i64(cpi)},
-		"clazzid":  {i64(clazzID)},
-		"ut":       {"s"},
-		"pEnc":     {penc},
-	}
-	_, body, err := c.get(statAPI+"/task/s/index", params, ctx.Page)
+	st, err := c.taskSummary(courseID, clazzID, cpi, ctx)
 	if err != nil {
 		return ""
 	}
-	if m := regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`).FindSubmatch(body); len(m) > 1 {
-		return string(m[1])
+	return st.Enc
+}
+
+// MarkDocument completes a document task point. Unlike videos this is a single
+// request; the PDF/PPT itself is never downloaded.
+func (c *Client) MarkDocument(courseID, clazzID, chapterID int64, jobID, jtoken string) error {
+	if jobID == "" || jtoken == "" {
+		return errors.New("文档任务缺少 jobid 或 jtoken")
 	}
-	return ""
+	params := url.Values{
+		"jobid":       {jobID},
+		"knowledgeid": {i64(chapterID)},
+		"courseid":    {i64(courseID)},
+		"clazzid":     {i64(clazzID)},
+		"jtoken":      {jtoken},
+	}
+	var out struct {
+		Status any    `json:"status"`
+		Msg    string `json:"msg"`
+	}
+	if err := c.getJSON(mooc1+"/mooc-ans/job/document", params, pdfRef, &out); err != nil {
+		return err
+	}
+	if !boolOf(out.Status) {
+		if out.Msg != "" {
+			return errors.New(out.Msg)
+		}
+		return errors.New("文档任务未确认完成")
+	}
+	return nil
 }
 
 // --------------------------------------------------------------- video logs

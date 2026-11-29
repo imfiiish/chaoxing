@@ -6,6 +6,7 @@ const state = {
   courses: [],
   course: null,
   chapters: [],
+  courseSummary: null,
   jobs: [],
   jobFilter: "",
   starting: false,
@@ -15,7 +16,7 @@ const state = {
 
 const STATUS_TEXT = {
   pending: "待处理",
-  running: "观看中",
+  running: "处理中",
   done: "已完成",
   skipped: "已跳过",
   failed: "失败",
@@ -288,14 +289,24 @@ function renderCourses() {
     const cover = c.image
       ? `<img src="${esc(img(c.image))}" alt="" loading="lazy" onerror="this.outerHTML='<div class=&quot;ph&quot;></div>'"/>`
       : `<div class="ph"></div>`;
+    const jobCount = Number(c.jobCount) || 0;
+    const jobDone = Number(c.jobFinishCount) || 0;
+    const jobRate = jobCount ? Math.max(0, Math.min(100, Number(c.jobRate) || 0)) : 0;
+    const progress = jobCount
+      ? `<div class="course-prog">
+          <div class="bar"><i style="width:${jobRate}%"></i></div>
+          <div class="sub">任务点 ${jobDone}/${jobCount} · ${Math.round(jobRate)}%</div>
+        </div>`
+      : "";
     return `<div class="course-card" data-idx="${idx}">
       ${cover}
       <div class="body">
         <div class="name">${name}</div>
         <div class="teacher">${teacher}</div>
+        ${progress}
         <div class="foot">
           ${ended ? '<span class="pill warn">已结束</span>' : '<span class="pill good">进行中</span>'}
-          <button class="tiny" data-open="${idx}">查看视频</button>
+          <button class="tiny" data-open="${idx}">查看任务点</button>
         </div>
       </div>
     </div>`;
@@ -336,6 +347,7 @@ async function refreshDetail() {
     const data = await api(
       acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/videos?cpi=${c.cpi}`));
     state.chapters = data.chapters || [];
+    state.courseSummary = data.courseSummary || null;
     renderDetail(data.summary || {});
   } catch (e) {
     box.innerHTML = `<div class="msg bad">读取失败：${esc(e.message)}</div>`;
@@ -347,10 +359,19 @@ function renderDetail(summary) {
   const finished = summary.finished || 0;
   const total = summary.total || 0;
   const pct = total ? Math.round((finished / total) * 100) : 0;
+  const cs = state.courseSummary || {};
+  const totalTasks = Number(cs.totalTasks) || 0;
+  const doneTasks = Number(cs.completedTasks) || 0;
+  const resources = Number(cs.totalResources) || 0;
+  const resourceBoxes = totalTasks
+    ? `<div class="box"><b>${doneTasks}/${totalTasks}</b><span>课程任务点（含测验等）</span></div>
+       <div class="box"><b>${resources}</b><span>学习资源</span></div>`
+    : "";
   $("#detailSummary").innerHTML = `
-    <div class="box"><b>${finished}/${total}</b><span>视频任务点</span></div>
-    <div class="box"><b>${pct}%</b><span>完成率</span></div>
-    <div class="box"><b>${state.chapters.length}</b><span>含视频章节</span></div>
+    <div class="box"><b>${finished}/${total}</b><span>视频 / 文档任务点</span></div>
+    <div class="box"><b>${pct}%</b><span>可刷任务完成率</span></div>
+    ${resourceBoxes}
+    <div class="box"><b>${state.chapters.length}</b><span>含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
 
   const list = $("#chapterList");
@@ -358,30 +379,36 @@ function renderDetail(summary) {
     ? `<div class="msg">该课程已结束，超星通常会拒绝继续学习；下面的按钮已禁用。</div>`
     : "";
   if (!state.chapters.length) {
-    list.innerHTML = `<div class="muted">这个课程还没有视频任务点，或需要先登录/刷新。</div>`;
+    list.innerHTML = `<div class="muted">这个课程还没有可刷的任务点（视频 / 文档），或需要先登录/刷新。</div>`;
     return;
   }
   list.innerHTML = endedNotice + state.chapters.map((ch) => {
     const videos = (ch.videos || []).map((v) => {
+      const isDoc = v.type === "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
       const badge = v.finished
         ? '<span class="badge done">已完成</span>'
         : '<span class="badge pending">未完成</span>';
-      const watch = v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看";
+      const meta = isDoc
+        ? (v.finished ? "文档任务点已完成" : "文档任务点待完成")
+        : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看");
       const action = v.finished
         ? `<button class="tiny ghost" disabled>已完成</button>`
         : ended
           ? `<button class="tiny ghost" disabled>已结束</button>`
           : `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`;
-      return `<div class="video">
-        <div class="vname">
-          <div class="t" title="${esc(v.name)}">${esc(v.name)}</div>
-          <div class="m">${esc(v.intro || "")} · ${watch}</div>
-        </div>
-        <div class="barline">
+      const barline = isDoc
+        ? `<div class="barline"><span>${v.finished ? "已完成" : "待完成"}</span></div>`
+        : `<div class="barline">
           <div class="bar ${v.finished ? "good" : ""}"><i style="width:${prog}%"></i></div>
           <span>覆盖 ${prog.toFixed(1)}%</span>
+        </div>`;
+      return `<div class="video">
+        <div class="vname">
+          <div class="t" title="${esc(v.name)}"><span class="pill">${esc(v.type || "视频")}</span> ${esc(v.name)}</div>
+          <div class="m">${esc(v.intro || "")} · ${meta}</div>
         </div>
+        ${barline}
         <div class="actions">${badge} ${action}</div>
       </div>`;
     }).join("");
@@ -390,10 +417,10 @@ function renderDetail(summary) {
       <div class="chapter-head">
         <div>
           <div class="title">${esc(ch.combineName || ch.name)}</div>
-          <div class="sub">${ch.finished}/${ch.total} 个视频已完成</div>
+          <div class="sub">${ch.finished}/${ch.total} 个任务点已完成</div>
         </div>
         <div class="row">
-          <button class="tiny ghost" data-watch-chapter="${ch.id}" ${allDone || ended ? "disabled" : ""}>刷本章视频</button>
+          <button class="tiny ghost" data-watch-chapter="${ch.id}" ${allDone || ended ? "disabled" : ""}>刷本章</button>
         </div>
       </div>
       ${videos}
@@ -439,7 +466,7 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
     return;
   }
   if (batch && ids.length > 1) {
-    const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 3} 个视频/账号。继续？`);
+    const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 3} 个任务/账号。继续？`);
     if (!ok) return;
   }
   state.starting = true;
@@ -560,20 +587,21 @@ function renderJobs() {
         : j.error
           ? '<span class="badge failed">已停止</span>'
           : '<span class="badge done">已结束</span>';
-    const meta = `<span class="acct-chip">${esc(accountLabel(j.accountId))}</span> · ${fmtTime(j.created)} · ${j.done}/${j.total} 个视频`;
+    const meta = `<span class="acct-chip">${esc(accountLabel(j.accountId))}</span> · ${fmtTime(j.created)} · ${j.done}/${j.total} 个任务点`;
     const stop = (j.running || j.queued)
       ? `<button class="tiny danger" data-stop="${esc(j.id)}">停止</button>`
       : "";
     const videos = (j.videos || []).map((v) => {
       // Timeline coverage is based on accumulated watch time, while the job
       // resumes from the last playback position. Show both when they differ.
+      const isDoc = v.type === "文档";
       const watched = Math.max(Number(v.playingTime) || 0, (Number(v.watchTime) || 0) / 1000);
       const pct = v.duration ? Math.min(100, Math.round((watched / v.duration) * 100)) : 0;
       const posPct = v.duration ? Math.min(100, Math.round((Number(v.playingTime) || 0) / v.duration * 100)) : 0;
-      const progText = posPct === pct ? `覆盖 ${pct}%` : `播放 ${posPct}% · 覆盖 ${pct}%`;
+      const progText = isDoc ? "提交中" : (posPct === pct ? `覆盖 ${pct}%` : `播放 ${posPct}% · 覆盖 ${pct}%`);
       const cls = v.status === "done" ? "done" : v.status === "failed" ? "failed" : v.status === "skipped" ? "skipped" : v.status === "running" ? "running" : "pending";
       return `<div class="job-video">
-        <div class="t" title="${esc(v.name)}">${esc(v.name)}</div>
+        <div class="t" title="${esc(v.name)}"><span class="pill">${esc(v.type || "视频")}</span> ${esc(v.name)}</div>
         <div class="s"><span class="badge ${cls}">${esc(STATUS_TEXT[v.status] || v.status)}</span>
           ${v.status === "running" ? `<div class="muted" style="font-size:11px">${progText}</div>` : ""}
         </div>
@@ -587,7 +615,7 @@ function renderJobs() {
         <div class="row">${badge} ${stop}</div>
       </div>
       <div class="job-body">
-        <div class="job-videos">${videos || '<div class="muted" style="padding:12px 14px">暂无视频</div>'}</div>
+        <div class="job-videos">${videos || '<div class="muted" style="padding:12px 14px">暂无任务点</div>'}</div>
         <div class="job-logs" id="logs-${esc(j.id)}">${logs || '<div class="muted">等待日志…</div>'}</div>
       </div>
     </div>`;
@@ -645,7 +673,7 @@ function bindEvents() {
     const batch = $("#allAccounts").checked;
     const n = Number($("#concurrency").value) || 3;
     const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
-    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成视频？\n\n每账号并发 ${n} 个视频。\n注意：超星按真实观看时长累计，长视频会跑较久；并发越高越容易被风控。`)) return;
+    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点（视频 + 文档）？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，长视频会跑较久。\n并发越高越容易被风控。`)) return;
     startJob({ chapterId: 0, jobIds: [], batch });
   };
 }

@@ -157,11 +157,19 @@ func handleAccountCourses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	// One extra request gives every in-progress course its task-point rate.
+	// Ended courses are not covered and simply keep the zero values.
+	jobInfo, _ := acct.client.StuJobInfo(courses)
 	includeEnded := r.URL.Query().Get("all") == "1"
 	out := make([]cx.Course, 0, len(courses))
 	for _, c := range courses {
 		if c.State != 0 && !includeEnded {
 			continue
+		}
+		if ji, ok := jobInfo[c.ClazzID]; ok {
+			c.JobCount = ji.JobCount
+			c.JobFinishCount = ji.JobFinishCount
+			c.JobRate = ji.JobRate
 		}
 		out = append(out, c)
 	}
@@ -199,7 +207,10 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 	for _, ch := range chapters {
 		var vids []cx.VideoTask
 		for _, t := range ch.Tasks {
-			if t.Type != "视频" && t.Type != "" {
+			if t.Type == "" {
+				t.Type = "视频"
+			}
+			if t.Type != "视频" && t.Type != "文档" {
 				continue
 			}
 			vids = append(vids, t)
@@ -216,9 +227,16 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 			Finished: countDone(vids), Total: len(vids), Videos: vids,
 		})
 	}
+	// Resource/task totals come from the stat2 task page; failure to load them
+	// must not hide the task-point list below.
+	var courseSummary any
+	if cs, err := acct.client.CourseSummary(courseID, clazzID, cpi); err == nil {
+		courseSummary = cs
+	}
 	writeJSON(w, 200, map[string]any{
-		"chapters": out,
-		"summary":  map[string]any{"finished": finished, "total": total},
+		"chapters":      out,
+		"summary":       map[string]any{"finished": finished, "total": total},
+		"courseSummary": courseSummary,
 	})
 }
 

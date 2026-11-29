@@ -149,6 +149,8 @@ button.tiny { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
 .course-card .body { padding: 12px 14px 14px; display: grid; gap: 6px; flex: 1; }
 .course-card .name { font-weight: 650; line-height: 1.35; }
 .course-card .teacher { color: var(--muted); font-size: 12px; }
+.course-card .course-prog { display: grid; gap: 5px; margin-top: 2px; }
+.course-card .course-prog .sub { color: var(--muted); font-size: 11px; }
 .course-card .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; padding-top: 6px; }
 .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); background: rgba(255,255,255,.02); }
 .pill.good { color: #b9f6dd; border-color: rgba(52, 211, 153, .35); background: rgba(52, 211, 153, .1); }
@@ -196,6 +198,7 @@ button.tiny { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
 .video:first-of-type { border-top: 0; }
 .video .vname { min-width: 0; }
 .video .vname .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.video .vname .t .pill, .job-video .t .pill { margin-right: 5px; vertical-align: 1px; }
 .video .vname .m { color: var(--muted); font-size: 12px; }
 .video .actions { text-align: right; }
 

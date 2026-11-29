@@ -17,10 +17,10 @@ cd chaoxing
 
 1. 在 **账号管理** 里输入手机号 / 密码，点 **添加并登录**；可以添加任意多个账号
 2. 每个账号卡片会显示登录状态、头像、运行中任务数
-3. 点账号卡片 / **查看课程** → 选择课程 → **查看视频**
-4. 选择 **刷这个**、**刷本章视频** 或 **刷完本课程视频**
+3. 点账号卡片 / **查看课程** → 选择课程 → **查看任务点**
+4. 选择 **刷这个**、**刷本章** 或 **刷完本课程任务点**（视频 + 文档）
    - 勾选 **所有账号一起刷** 后，会让每个已登录账号分别启动同一门课程
-   - 并发、心跳间隔按账号独立生效
+   - 并发按账号独立生效；心跳间隔只影响视频（文档一次请求完成）
 5. **任务队列** 汇总所有账号的任务，可按账号筛选，实时显示心跳与日志，可随时停止
 
 多账号同时刷课：给账号 A 启动任务后，再切到账号 B 启动任务即可，两边会并行执行，
@@ -50,10 +50,12 @@ cd chaoxing
 | 多账号管理 | 添加 / 删除 / 重新登录 / 退出，账号持久化到 `accounts.json` |
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
-| 课程 / 任务点 | 按账号读取课程、章节视频、完成状态、已观看时长、时间轴覆盖率 |
-| 自动刷视频 | 单个 / 单章 / 整门课；默认 3 路并发、可调到 6 路；后台任务、可停止 |
-| 重复任务防护 | 同一账号下相同视频已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
+| 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
+| 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
+| 自动刷任务点 | 视频 + 文档：单个 / 单章 / 整门课；默认 3 路并发、可调到 6 路；后台任务、可停止 |
+| 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
 | 批量开课 | 勾选“所有账号一起刷”后，按课程 ID 或课程名在其他账号上自动匹配并启动 |
+| 文档任务点 | 通过 `job/document` 一键完成 PDF / PPT / Word 任务点，无需下载文件 |
 | 任务看板 | 汇总所有账号任务，按账号筛选，保留左右栏滚动位置，实时日志 |
 | 图片代理 | 课程封面、头像走 `/api/img` 绕过 CDN Referer 防盗链 |
 | 单页控制台 | 原生 HTML/CSS/JS，嵌入二进制，无 npm 依赖 |
@@ -81,6 +83,9 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 
    其中 `userid` 是账号的 `puid`（查询参数），URL 路径里的 `userid` 是课程的 `cpi`。
 
+文档任务点只用一次 GET 完成（`job/document`），不需要心跳；`jtoken` 来自章节卡片
+`mArg.attachments[].jtoken`，和视频附件一样需要先读取 `knowledge/cards`。
+
 其他要点：
 
 - `objectId` / `dtoken` 来自 `GET https://mooc1.chaoxing.com/ananas/status/{objectId}?k={fid}&flag=normal&ro=0&_dc=<ms>`。
@@ -100,7 +105,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 - 服务端存在任务点数量 / 单次学习时长上限（`hasJobLimit`、`videoTimeLimit`），
   触发后任务会暂停或等待。
 - 重复点击“刷这个”不会创建多个任务：后端在插入任务时原子检查同账号下是否已有
-  任务正在处理相同视频，有则返回 409；前端也会在请求期间忽略重复点击。
+  任务正在处理相同任务点，有则返回 409；前端也会在请求期间忽略重复点击。
 - 已结束课程（课程状态 `state != 0`）通常不允许继续学习，网页会禁用刷课按钮；
   强行调用接口一般会得到 403。
 - 观看时长和任务点状态在服务端有延迟，任务结束不一定立刻变「已完成」，可稍后刷新。
@@ -119,7 +124,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 
 - 每个账号一个 `cx.Manager`，各自有上限 8 的并发信号量，默认每个任务 3 路。
 - 不同账号的任务完全并行；同一账号内不同任务也会按各自并发数运行。
-- 并发越高越快，但同一账号同时上报过多视频更容易触发风控，建议 2–3。
+- 并发越高越快，但同一账号同时上报过多任务更容易触发风控，建议 2–3。
 
 ## HTTP API（管理员）
 
@@ -133,7 +138,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | POST | `/api/accounts/{id}/relogin` | 强制重新登录 |
 | POST | `/api/accounts/{id}/logout` | 退出 |
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
-| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频任务点 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频 / 文档任务点 + 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/attachments?cpi=&chapterId=` | 章节资源（调试） |
 | POST | `/api/accounts/{id}/jobs` | 为该账号启动刷课任务 |
 | GET | `/api/jobs` | 所有账号的任务 |
@@ -157,10 +162,10 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 }'
 ```
 
-- `chapterId` 不传 = 整门课；`jobIds` 不传 = 该范围内所有未完成视频。
+- `chapterId` 不传 = 整门课；`jobIds` 不传 = 该范围内所有未完成的视频和文档任务点。
 - `autoResolve=true`：按 `courseId/clazzId`，找不到时按 `courseName`
   在该账号的课程里重新匹配，用于“所有账号一起刷”。
-- `concurrency` 默认 3，最大 8（单账号同时观看的视频数量）。
+- `concurrency` 默认 3，最大 8（单账号同时处理的任务数量；文档任务很快，视频按真实时长）。
 
 ## 数据来源
 
@@ -172,15 +177,20 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 | 学习页上下文 | `GET stat2-ans.chaoxing.com/study-data/index` |
 | 视频任务点 | `GET stat2-ans.chaoxing.com/stat2/task/s/progress/detail` |
 | 章节卡片 / `mArg` | `GET mooc1.chaoxing.com/mooc-ans/knowledge/cards` |
-| 视频元信息 / dtoken | `GET mooc1.chaoxing.com/ananas/status/{objectId}` |
+| 课程任务点完成率（批量） | `GET mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu-job-info` |
+| 课程任务 / 资源总数 | `GET stat2-ans.chaoxing.com/stat2/task/s/index` |
+| 视频 / 文档元信息 | `GET mooc1.chaoxing.com/ananas/status/{objectId}` |
+| 文档任务点完成 | `GET mooc1.chaoxing.com/mooc-ans/job/document` |
 | 视频心跳 | `GET mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}` |
 | 图片 | `photo.chaoxing.com`、`p.ananas.chaoxing.com`、`*.cldisk.com` |
 
 ## 当前范围
 
-已实现：**视频任务点**（多账号）。
+已实现：**视频任务点 + 文档任务点**（多账号）。
 
-尚未实现：文档任务点、章节测验、讨论、签到等写操作。
+尚未实现：章节测验 / 作业提交、讨论、签到等写操作。
+
+接口字段备忘见 [`docs/chaoxing-api.md`](docs/chaoxing-api.md)（不含 Cookie / token）。
 
 ## 目录
 
@@ -189,8 +199,10 @@ chaoxing/
 ├── main.go              HTTP 服务 + 多账号 API + 静态资源
 ├── accounts.go          账号中心 / 持久化 / 全局任务汇总
 ├── cx/
-│   ├── client.go        登录、课程、任务点、章节卡片、视频心跳
-│   └── watch.go         单账号后台刷课任务 / 日志 / 停止
+│   ├── client.go        登录、课程、任务点、章节卡片、文档提交、视频心跳
+│   └── watch.go         单账号后台任务（视频 / 文档）/ 日志 / 停止
+├── docs/
+│   └── chaoxing-api.md  任务点接口字段备忘（已脱敏）
 ├── web/                 控制台前端（embed 进二进制）
 ├── run.sh
 ├── .env.example
