@@ -395,3 +395,124 @@ footer {
   background: var(--panel);
 }
 .cxsecret { font-family: "cxsecret", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+
+/* ------------------------------------------------------- course drawer */
+
+.drawer-mask {
+  position: fixed; inset: 0; z-index: 40;
+  background: rgba(4, 8, 18, .62);
+  opacity: 0; pointer-events: none;
+  transition: opacity .18s ease;
+}
+.drawer-mask.show { opacity: 1; pointer-events: auto; }
+
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 41;
+  width: min(760px, 100vw);
+  display: flex; flex-direction: column;
+  background: linear-gradient(180deg, #111833, #0d1428);
+  border-left: 1px solid var(--line);
+  box-shadow: -24px 0 70px rgba(0, 0, 0, .5);
+  transform: translateX(102%);
+  transition: transform .2s ease;
+}
+.drawer.show { transform: translateX(0); }
+
+.drawer-head {
+  display: flex; align-items: center; gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.drawer-head .grow { flex: 1; min-width: 0; }
+.drawer-head h2 { font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-head .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-cover {
+  width: 64px; height: 44px; border-radius: 8px;
+  object-fit: cover; flex: none; background: var(--panel-2);
+}
+
+.drawer-tabs {
+  display: flex; gap: 6px; overflow-x: auto;
+  padding: 10px 16px; flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.drawer-tabs button {
+  background: transparent; border: 1px solid transparent;
+  color: var(--muted); padding: 6px 12px; border-radius: 999px;
+  white-space: nowrap; font-size: 13px;
+}
+.drawer-tabs button:hover { color: var(--text); }
+.drawer-tabs button.active {
+  color: #dbe7ff; background: rgba(91, 140, 255, .16);
+  border-color: rgba(91, 140, 255, .45);
+}
+
+.drawer-body {
+  padding: 16px 18px 40px;
+  overflow-y: auto; flex: 1;
+}
+.drawer-tools {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; margin-bottom: 14px;
+  border: 1px solid var(--line); border-radius: 12px;
+  background: rgba(255, 255, 255, .02);
+}
+.section-title {
+  margin: 18px 0 10px;
+  font-weight: 650; color: #cfe0ff; font-size: 13px;
+}
+.section-title:first-child { margin-top: 0; }
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 10px;
+}
+.stat {
+  border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 12px; background: rgba(255, 255, 255, .025);
+}
+.stat .label { color: var(--muted); font-size: 11px; }
+.stat .value { font-size: 20px; font-weight: 700; margin-top: 2px; }
+.stat .value small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 2px; }
+
+.drawer-list { display: grid; gap: 8px; }
+.drawer-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: rgba(255, 255, 255, .018);
+}
+.drawer-row .grow { flex: 1; min-width: 0; }
+.drawer-row .title { font-weight: 600; line-height: 1.4; }
+.drawer-row .meta { color: var(--muted); font-size: 12px; }
+.row-icon { width: 30px; height: 30px; border-radius: 8px; object-fit: cover; flex: none; background: var(--panel-2); }
+.drawer-empty { padding: 18px 4px; }
+.drawer-chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+
+.data-table { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+.data-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.data-table th, .data-table td { padding: 9px 12px; text-align: left; border-bottom: 1px solid rgba(255,255,255,.05); }
+.data-table th { color: var(--muted); font-weight: 600; font-size: 12px; background: rgba(255, 255, 255, .025); }
+.data-table tr:last-child td { border-bottom: 0; }
+.data-table td.num { white-space: nowrap; }
+.data-table .muted { color: var(--muted); }
+
+.loading {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--muted); font-size: 13px; padding: 18px 4px;
+}
+.spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid rgba(255,255,255,.18);
+  border-top-color: var(--accent);
+  animation: spin .7s linear infinite;
+  display: inline-block;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 640px) {
+  .drawer { width: 100vw; }
+  .drawer-body { padding: 14px 12px 40px; }
+}

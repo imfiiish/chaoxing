@@ -771,6 +771,9 @@ func (c *Client) SubmitWork(courseID, clazzID, cpi, chapterID int64, jobID strin
 	if !res.OK && res.Msg == "" {
 		res.Msg = "提交失败"
 	}
+	if res.OK {
+		c.InvalidateCourse(courseID, clazzID)
+	}
 	return res, nil
 }
 

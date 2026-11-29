@@ -93,6 +93,24 @@ func (m *Manager) insert(job *Job, targets map[string]bool) error {
 	}
 	m.jobs[job.ID] = job
 	m.order = append([]string{job.ID}, m.order...)
+	// Keep the job list bounded: finished jobs are only history, and every
+	// snapshot copies their logs/videos on each poll.
+	const maxJobsPerAccount = 60
+	for len(m.order) > maxJobsPerAccount {
+		id := m.order[len(m.order)-1]
+		old := m.jobs[id]
+		busy := false
+		if old != nil {
+			old.mu.Lock()
+			busy = old.running || old.queued
+			old.mu.Unlock()
+		}
+		if busy {
+			break
+		}
+		delete(m.jobs, id)
+		m.order = m.order[:len(m.order)-1]
+	}
 	return nil
 }
 

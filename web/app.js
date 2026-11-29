@@ -14,6 +14,10 @@ const state = {
   workByJob: new Map(),
   pollTimer: null,
   lastRunning: false,
+  drawerCache: {},
+  drawer: { key: null, tab: "overview" },
+  accountsKey: "",
+  accountIdsKey: "",
 };
 
 const STATUS_TEXT = {
@@ -68,6 +72,40 @@ function accountLabel(id) {
   return a ? (a.name || a.phone) : (id || "未知账号");
 }
 
+// ------------------------------------------------------------- utilities
+
+const num = (v, d = 0) => (v === undefined || v === null || v === "" || v === "-" ? d : v);
+const sum = (arr, fn = (x) => x) => (arr || []).reduce((s, x) => s + Number(fn(x) || 0), 0);
+const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number(v) || 0));
+const emptyBox = (t = "暂无数据") => `<div class="muted drawer-empty">${esc(t)}</div>`;
+const statBlock = (label, value, suffix = "") =>
+  `<div class="stat"><div class="label">${esc(label)}</div>
+   <div class="value">${value}${suffix ? `<small>${esc(suffix)}</small>` : ""}</div></div>`;
+const TYPE_NAME = { work: "作业", exam: "考试", test: "测验" };
+
+function fmtDateTime(ms) {
+  if (!ms) return "—";
+  const n = typeof ms === "string" && /^\d+$/.test(ms) ? Number(ms) : ms;
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return String(ms);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function countdown(ms) {
+  if (!ms) return "";
+  const diff = Number(ms) - Date.now();
+  const abs = Math.abs(diff);
+  const day = Math.floor(abs / 86400000);
+  const hour = Math.floor((abs % 86400000) / 3600000);
+  const min = Math.floor((abs % 3600000) / 60000);
+  let text;
+  if (day > 0) text = `${day} 天 ${hour} 小时`;
+  else if (hour > 0) text = `${hour} 小时 ${min} 分`;
+  else text = `${min} 分钟`;
+  return diff >= 0 ? `剩 ${text}` : `已逾期 ${text}`;
+}
+
 // ---------------------------------------------------------------- boot
 
 async function boot() {
@@ -88,6 +126,8 @@ async function refreshAccounts() {
   const data = await api("/api/accounts");
   state.accounts = data.items || [];
   state.summary = data.summary || {};
+  state.accountsKey = JSON.stringify(state.accounts);
+  state.accountIdsKey = state.accounts.map((a) => a.id).join("|");
   renderOverview();
   renderAccounts();
   renderJobFilter();
@@ -98,7 +138,8 @@ function renderOverview() {
   $("#overview").innerHTML =
     `<span class="ov"><b>${s.accounts || 0}</b> 账号</span>` +
     `<span class="ov"><b>${s.loggedIn || 0}</b> 已登录</span>` +
-    `<span class="ov"><b>${s.activeJobs || 0}</b> 运行中</span>`;
+    `<span class="ov"><b>${s.activeJobs || 0}</b> 运行中</span>` +
+    `<span class="ov" title="本进程启动以来所有账号发往超星的 HTTP 请求数"><b>${s.requests || 0}</b> 上游请求</span>`;
 }
 
 function renderAccounts() {
@@ -175,7 +216,7 @@ function renderAccounts() {
         state.course = null;
         state.chapters = [];
         $("#coursesSection").classList.add("hidden");
-        $("#detailSection").classList.add("hidden");
+        closeDrawer();
       }
       await refreshAccounts();
     };
@@ -244,11 +285,11 @@ async function loginAll() {
 async function openAccount(id, opts = {}) {
   const acct = accountById(id);
   if (!acct) return;
+  if (state.accountId !== id) closeDrawer();
   state.accountId = id;
   state.course = null;
   state.chapters = [];
   $("#coursesSection").classList.remove("hidden");
-  $("#detailSection").classList.add("hidden");
   $("#coursesTitle").textContent = `账号：${acct.name || acct.phone}`;
   $("#coursesSub").textContent = acct.loggedIn
     ? `${acct.phone}${acct.school ? " · " + acct.school : ""}`
@@ -264,13 +305,13 @@ async function openAccount(id, opts = {}) {
   }
 }
 
-async function loadCourses() {
+async function loadCourses(force = false) {
   if (!state.accountId) return;
   const grid = $("#courseGrid");
   grid.innerHTML = `<div class="muted">正在加载课程…</div>`;
   try {
     const all = $("#showEnded").checked ? "1" : "0";
-    const data = await api(acctPath(state.accountId, `/courses?all=${all}`));
+    const data = await api(acctPath(state.accountId, `/courses?all=${all}${force ? "&refresh=1" : ""}`));
     state.courses = data.items || [];
     renderCourses();
   } catch (e) {
@@ -308,7 +349,7 @@ function renderCourses() {
         ${progress}
         <div class="foot">
           ${ended ? '<span class="pill warn">已结束</span>' : '<span class="pill good">进行中</span>'}
-          <button class="tiny" data-open="${idx}">查看任务点</button>
+          <button class="tiny" data-open="${idx}">查看详情</button>
         </div>
       </div>
     </div>`;
@@ -324,38 +365,354 @@ function renderCourses() {
   });
 }
 
-// ---------------------------------------------------------------- detail
+// ---------------------------------------------------------------- drawer
+
+const DRAWER_TABS = [
+  ["overview", "概览"],
+  ["tasks", "任务点"],
+  ["works", "作业"],
+  ["exams", "考试"],
+  ["chapterExams", "章节测验"],
+  ["signs", "签到"],
+  ["activities", "互动"],
+];
+
+// Each account+course caches every tab independently. Opening the drawer only
+// loads 概览; other tabs are fetched on first click, so a course open is one
+// request instead of seven.
+function drawerKey() {
+  const c = state.course;
+  return `${state.accountId}|${c ? c.courseId : 0}|${c ? c.clazzId : 0}`;
+}
+
+function drawerCacheFor(key) {
+  return state.drawerCache[key] || (state.drawerCache[key] = {});
+}
+
+function drawerTabURL(tab, c, force = false) {
+  const base = acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}`);
+  const q = `cpi=${c.cpi}${force ? "&refresh=1" : ""}`;
+  switch (tab) {
+    case "overview": return `${base}/overview?${q}`;
+    case "tasks": return `${base}/videos?${q}`;
+    case "works": return `${base}/works?${q}`;
+    case "exams": return `${base}/exams?${q}`;
+    case "chapterExams": return `${base}/chapter-exams?${q}`;
+    case "signs": return `${base}/signs?${q}`;
+    case "activities": return `${base}/activities?${q}`;
+  }
+  return base;
+}
 
 async function openCourse(course) {
   state.course = course;
+  state.chapters = [];
+  state.courseSummary = null;
   state.taskWarning = "";
-  $("#detailTitle").textContent = course.courseName || course.name || "课程";
+  state.workByJob = new Map();
+
   const acct = accountById(state.accountId);
-  $("#detailSub").textContent =
-    `${acct ? (acct.name || acct.phone) + " · " : ""}` +
-    `${course.name || ""} ${course.teacher ? "· " + course.teacher : ""}`;
-  $("#detailSection").classList.remove("hidden");
-  $("#watchAll").disabled = course.state !== 0;
-  $("#detailSection").scrollIntoView({ behavior: "smooth", block: "start" });
-  await refreshDetail();
+  const title = course.courseName || course.name || "课程详情";
+  $("#drawerTitle").textContent = title;
+  $("#drawerSub").textContent = [
+    acct ? (acct.name || acct.phone) : "",
+    course.name || "",
+    course.teacher || "",
+    course.studentCount ? `${course.studentCount} 人` : "",
+  ].filter(Boolean).join(" · ");
+  const cover = $("#drawerCover");
+  if (course.image) {
+    cover.src = img(course.image);
+    cover.hidden = false;
+    cover.onerror = () => { cover.hidden = true; };
+  } else {
+    cover.hidden = true;
+    cover.removeAttribute("src");
+  }
+
+  $("#drawerBody").innerHTML = "";
+  $("#drawerTabs").innerHTML = DRAWER_TABS.map(
+    ([id, label]) => `<button type="button" data-dtab="${id}">${label}</button>`
+  ).join("");
+  state.drawer = { key: drawerKey(), tab: "overview" };
+  openDrawer();
+  await showDrawerTab("overview");
+}
+
+function openDrawer() {
+  $("#courseDrawer").classList.add("show");
+  $("#drawerMask").classList.add("show");
+}
+
+function closeDrawer() {
+  $("#courseDrawer").classList.remove("show");
+  $("#drawerMask").classList.remove("show");
+}
+
+function setActiveDrawerTab(tab) {
+  document.querySelectorAll("#drawerTabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.dtab === tab));
+}
+
+async function showDrawerTab(tab, force = false) {
+  const c = state.course;
+  if (!c) return;
+  state.drawer.tab = tab;
+  setActiveDrawerTab(tab);
+  const body = $("#drawerBody");
+  if (tab === "tasks") {
+    body.innerHTML = tasksShell();
+    bindTasksShell();
+    const box = $("#chapterList");
+    if (box) box.innerHTML = `<div class="muted">正在读取任务点…</div>`;
+  }
+  const cache = drawerCacheFor(state.drawer.key);
+  if (!force && cache[tab]) {
+    paintDrawerTab(tab, cache[tab]);
+    return;
+  }
+  if (tab !== "tasks") {
+    body.innerHTML = `<div class="loading"><span class="spinner"></span> 加载中…</div>`;
+  }
+  try {
+    const data = await api(drawerTabURL(tab, c, force));
+    cache[tab] = data;
+    if (state.drawer.key === drawerKey() && state.drawer.tab === tab) {
+      paintDrawerTab(tab, data);
+    }
+  } catch (e) {
+    if (state.drawer.key === drawerKey() && state.drawer.tab === tab) {
+      body.innerHTML = `<div class="msg bad">加载失败：${esc(e.message)}</div>`;
+    }
+  }
+}
+
+function tasksShell() {
+  const ended = state.course && state.course.state !== 0;
+  return `
+    <div class="drawer-tools">
+      <label class="inline">并发
+        <select id="concurrency">
+          <option value="2">2 个任务</option>
+          <option value="3" selected>3 个任务</option>
+          <option value="4">4 个任务</option>
+          <option value="5">5 个任务</option>
+          <option value="6">6 个任务</option>
+        </select>
+      </label>
+      <label class="inline">视频心跳间隔
+        <select id="interval">
+          <option value="60" selected>60 秒（推荐）</option>
+          <option value="45">45 秒</option>
+          <option value="30">30 秒</option>
+        </select>
+      </label>
+      <label class="toggle" title="对每个已登录账号分别启动同一门课程">
+        <input id="allAccounts" type="checkbox" /> 所有账号一起刷
+      </label>
+      <button id="watchAll" class="primary" ${ended ? "disabled" : ""}>刷完本课程任务点</button>
+      <button id="refreshDetail" class="ghost">刷新进度</button>
+    </div>
+    <div id="detailSummary" class="summary"></div>
+    <div id="chapterList" class="chapters"></div>`;
+}
+
+function bindTasksShell() {
+  const watchAll = $("#watchAll");
+  if (watchAll) watchAll.onclick = () => {
+    const c = state.course;
+    if (!c) return;
+    const batch = $("#allAccounts").checked;
+    const n = Number($("#concurrency").value) || 3;
+    const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
+    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点（视频 + 文档）？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，长视频会跑较久。\n并发越高越容易被风控。`)) return;
+    startJob({ chapterId: 0, jobIds: [], batch });
+  };
+  const refresh = $("#refreshDetail");
+  if (refresh) refresh.onclick = () => reloadDrawerTab("tasks", true);
+}
+
+async function reloadDrawerTab(tab, force = true) {
+  if (!state.drawer.key) return;
+  const cache = drawerCacheFor(state.drawer.key);
+  delete cache[tab];
+  await showDrawerTab(tab, force);
+}
+
+function paintDrawerTab(tab, data) {
+  if (tab === "overview") return paintOverviewTab(data);
+  if (tab === "tasks") return paintTasksTab(data);
+  if (tab === "works") return paintWorks(data);
+  if (tab === "exams") return paintExams(data);
+  if (tab === "chapterExams") return paintChapterExams(data);
+  if (tab === "signs") return paintSigns(data);
+  if (tab === "activities") return paintActivities(data);
+}
+
+function paintTasksTab(data) {
+  state.chapters = data.chapters || [];
+  state.courseSummary = data.courseSummary || null;
+  state.taskWarning = data.warning || "";
+  if (!$("#chapterList")) return; // the user switched tabs while loading
+  renderDetail(data.summary || {});
+}
+
+function paintOverviewTab(data) {
+  const stats = data.stats || {};
+  const course = data.course || state.course || {};
+  const job = (stats.job && stats.job.data) || {};
+  const work = (stats.work && stats.work.data) || {};
+  const test = (stats.test && stats.test.data) || {};
+  const sign = stats.sign || {};
+  const point = stats.point || {};
+  const weekPv = (stats.weekPv && stats.weekPv.data) || {};
+  const live = stats.live || {};
+  const group = (stats.groupTask && stats.groupTask.data) || {};
+  const coursesState = course.state === 0 || course.state === undefined;
+  const todos = [
+    ...((stats.behindTask && stats.behindTask.data) || []),
+    ...((stats.nearTask && stats.nearTask.data) || []),
+  ];
+  const todoHTML = todos.length
+    ? `<div class="drawer-list">${todos.map((t) => {
+        const overdue = t.endTime && Number(t.endTime) < Date.now();
+        return `<div class="drawer-row">
+          <span class="pill ${overdue ? "warn" : ""}">${esc(TYPE_NAME[t.eventType] || "任务")}</span>
+          <div class="grow"><div class="title">${esc(t.name || "任务")}</div>
+            <div class="meta">截止 ${esc(fmtDateTime(t.endTime))}</div></div>
+          <span class="pill ${overdue ? "warn" : ""}">${esc(countdown(t.endTime))}</span>
+        </div>`;
+      }).join("")}</div>`
+    : emptyBox("没有待办");
+
+  $("#drawerBody").innerHTML = `
+    <div class="stat-grid">
+      ${statBlock("章节任务点", `${num(job.job)}<small>/ ${num(job.publishJobNum)}</small>`)}
+      ${statBlock("任务点完成率", num(job.jobPer), "%")}
+      ${statBlock("任务点排名", num(job.jobRank), "名")}
+      ${statBlock("课程作业", `${num(work.finishCount)}<small>/ ${num(work.receivedNum)}</small>`)}
+      ${statBlock("章节测验", `${num(test.receivedNum)}<small>个</small>`)}
+      ${statBlock("测验完成率", num(test.finishPer), "%")}
+      ${statBlock("签到出勤率", num(sign.signPer), "%")}
+      ${statBlock("签到 (出勤/总数)", `${num(sign.attendanceCount)}<small>/ ${num(sign.allCount)}</small>`)}
+      ${statBlock("课程积分", num(point.totalActivityScore))}
+      ${statBlock("章节学习次数", sum(weekPv.counts), "次")}
+      ${statBlock("直播时长", num(live.watchTimeMinutes || live.playbackTime), "分钟")}
+      ${statBlock("分组任务", `${num(group.taskNum)}<small>/ ${num(group.publishTaskNum)}</small>`)}
+      ${statBlock("作业得分", num(work.workScore, "-"))}
+    </div>
+    <div class="section-title">课程信息</div>
+    <div class="drawer-list">
+      <div class="drawer-row"><div class="grow">
+        <div class="title">${esc(course.courseName || course.name || "")}</div>
+        <div class="meta">${esc(course.name || "")} · ${esc(course.teacher || "")}</div>
+      </div><span class="pill ${coursesState ? "good" : "warn"}">${coursesState ? "进行中" : "已结束"}</span></div>
+      <div class="drawer-row"><div class="grow"><div class="meta">
+        班级人数 ${esc(num(course.studentCount, "-"))} · 开始 ${esc(course.beginDate || "?")} · 结束 ${esc(course.endDate || "?")}
+      </div></div></div>
+    </div>
+    <div class="section-title">待办</div>
+    ${todoHTML}`;
+}
+
+function paintWorks(data) {
+  const items = data.items || [];
+  $("#drawerBody").innerHTML = items.length
+    ? `<div class="data-table"><table>
+      <thead><tr><th>作业名称</th><th>开始</th><th>截止</th><th>总分</th><th>提交</th><th>状态</th></tr></thead>
+      <tbody>${items.map((w) => {
+        const end = w.endTime || fmtDateTime(w.endTimeLong);
+        return `<tr>
+        <td>${esc(w.title || "")}</td>
+        <td class="muted">${esc(w.startTime || "—")}</td>
+        <td>${esc(end || "—")}</td>
+        <td class="num">${esc(num(w.totalScore, "-"))}</td>
+        <td class="muted">${esc(w.submitTime || "—")}</td>
+        <td><span class="pill ${/已|完成/.test(w.statusStr || "") ? "good" : ""}">${esc(w.statusStr || "—")}</span></td>
+      </tr>`; }).join("")}</tbody></table></div>`
+    : emptyBox("暂无作业");
+}
+
+function paintExams(data) {
+  const items = data.items || [];
+  $("#drawerBody").innerHTML = items.length
+    ? `<div class="data-table"><table>
+      <thead><tr><th>考试名称</th><th>开始</th><th>截止</th><th>总分</th><th>成绩</th><th>状态</th></tr></thead>
+      <tbody>${items.map((x) => {
+        const end = x.endTime || fmtDateTime(x.endTimeLong);
+        return `<tr>
+        <td>${esc(x.title || "")}</td>
+        <td class="muted">${esc(x.startTime || "—")}</td>
+        <td>${esc(end || "—")}</td>
+        <td class="num">${esc(num(x.totalScore, "-"))}</td>
+        <td class="num">${esc(num(x.score, "-"))}</td>
+        <td><span class="pill">${esc(x.statusStr || "—")}</span></td>
+      </tr>`; }).join("")}</tbody></table></div>`
+    : emptyBox("暂无考试");
+}
+
+function paintChapterExams(data) {
+  const items = data.items || [];
+  $("#drawerBody").innerHTML = `
+    <div class="stat-grid">
+      ${statBlock("章节测验数", data.total || items.length)}
+      ${statBlock("已完成", items.filter((x) => x.scoreStr && x.scoreStr !== "未查看").length)}
+    </div>` +
+    (items.length
+      ? `<div class="data-table"><table>
+        <thead><tr><th>测验</th><th>所属章节</th><th>我的得分</th><th>状态</th></tr></thead>
+        <tbody>${items.map((x) => `<tr>
+          <td>${esc(x.title || "")}</td>
+          <td class="muted">${esc(x.chapterName || "—")}</td>
+          <td class="num">${esc(num(x.score, "-"))}</td>
+          <td><span class="pill ${/已|完成/.test(x.statusStr || "") ? "good" : ""}">${esc(x.scoreStr || x.statusStr || "—")}</span></td>
+        </tr>`).join("")}</tbody></table></div>`
+      : emptyBox("暂无章节测验"));
+}
+
+function paintSigns(data) {
+  const s = data.summary || {};
+  const acts = data.activities || [];
+  const chips = [
+    ["出勤", s.attendanceCount], ["缺勤", s.absenceCount], ["迟到", s.lateCount],
+    ["早退", s.earlyCount], ["病假", s.sickCount], ["事假", s.personnalCount], ["公假", s.publicCount],
+  ].filter(([, v]) => v !== undefined);
+  $("#drawerBody").innerHTML = `
+    <div class="stat-grid">
+      ${statBlock("签到出勤率", num(s.signPer), "%")}
+      ${statBlock("出勤 / 总数", `${num(s.attendanceCount)}<small>/ ${num(s.allCount)}</small>`)}
+      ${statBlock("缺勤", num(s.absenceCount))}
+    </div>
+    <div class="drawer-chips">${chips.map(([k, v]) => `<span class="pill">${esc(k)} ${num(v)}</span>`).join("")}</div>
+    <div class="section-title">签到记录</div>` +
+    (acts.length
+      ? `<div class="data-table"><table>
+        <thead><tr><th>时间</th><th>类型</th><th>发起人</th><th>签到时间</th><th>状态</th></tr></thead>
+        <tbody>${acts.map((a) => `<tr>
+          <td class="num">${esc(String(a.startTime || "").slice(0, 16))}</td>
+          <td>${esc(a.name || "—")}</td>
+          <td class="muted">${esc(a.teacher || "—")}</td>
+          <td class="num muted">${esc(String(a.submitTime || "—").slice(0, 16))}</td>
+          <td><span class="pill ${[1, 2].includes(a.status) ? "good" : a.status === 11 ? "" : "warn"}">${esc(a.statusStr || "—")}</span></td>
+        </tr>`).join("")}</tbody></table></div>`
+      : emptyBox("暂无签到记录"));
+}
+
+function paintActivities(data) {
+  const items = data.items || [];
+  $("#drawerBody").innerHTML = items.length
+    ? `<div class="drawer-list">${items.map((a) => `<div class="drawer-row">
+        ${a.logo ? `<img class="row-icon" src="${esc(img(a.logo))}" alt="" onerror="this.remove()">` : ""}
+        <div class="grow"><div class="title">${esc(a.name || "活动")}</div>
+          <div class="meta">${esc(a.typeName || "")} · ${esc(fmtDateTime(a.startTime))}${a.endTime ? ` ~ ${esc(fmtDateTime(a.endTime))}` : ""}</div></div>
+        <span class="pill ${a.status === 2 ? "" : "good"}">${esc(a.statusStr || "")}</span>
+        ${Number(a.userStatus) === 1 ? '<span class="pill good">已参与</span>' : ""}
+      </div>`).join("")}</div>`
+    : emptyBox("暂无互动活动");
 }
 
 async function refreshDetail() {
-  const c = state.course;
-  if (!c || !state.accountId) return;
-  const box = $("#chapterList");
-  box.innerHTML = `<div class="muted">正在读取任务点…</div>`;
-  $("#detailSummary").innerHTML = "";
-  try {
-    const data = await api(
-      acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/videos?cpi=${c.cpi}`));
-    state.chapters = data.chapters || [];
-    state.courseSummary = data.courseSummary || null;
-    state.taskWarning = data.warning || "";
-    renderDetail(data.summary || {});
-  } catch (e) {
-    box.innerHTML = `<div class="msg bad">读取失败：${esc(e.message)}</div>`;
-  }
+  return reloadDrawerTab("tasks", true);
 }
 
 function renderDetail(summary) {
@@ -655,7 +1012,15 @@ async function submitWork() {
     if (res.stuStatus) text += `（stuStatus=${res.stuStatus}）`;
     $("#workMsg").textContent = text;
     $("#workMsg").className = "msg " + (res.ok && res.passed ? "good" : res.ok ? "" : "bad");
-    if (res.ok) await refreshDetail();
+    if (res.ok) {
+      const key = state.drawer.key;
+      if (key && state.drawerCache[key]) {
+        delete state.drawerCache[key].tasks;
+        delete state.drawerCache[key].chapterExams;
+        delete state.drawerCache[key].overview;
+      }
+      if (state.drawer.tab === "tasks") await reloadDrawerTab("tasks", true);
+    }
   } catch (e) {
     $("#workMsg").textContent = `提交失败：${e.message}`;
     $("#workMsg").className = "msg bad";
@@ -729,6 +1094,11 @@ async function poll(initial = false) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
+  // Do not burn CPU/network while the tab is in the background.
+  if (document.hidden) {
+    state.pollTimer = setTimeout(() => poll(false), 15000);
+    return;
+  }
   let accData;
   let jobData;
   try {
@@ -740,14 +1110,25 @@ async function poll(initial = false) {
   state.accounts = accData.items || [];
   state.summary = accData.summary || {};
   state.jobs = jobData.items || [];
-  renderOverview();
-  renderAccounts();
-  renderJobFilter();
+
+  // Rebuilding the account grid/select on every poll resets the open dropdown
+  // and re-creates avatars; only do it when the payload actually changed.
+  const accKey = JSON.stringify(state.accounts);
+  if (accKey !== state.accountsKey) {
+    state.accountsKey = accKey;
+    renderOverview();
+    renderAccounts();
+  }
+  const idsKey = state.accounts.map((a) => a.id).join("|");
+  if (idsKey !== state.accountIdsKey) {
+    state.accountIdsKey = idsKey;
+    renderJobFilter();
+  }
   renderJobs();
 
   const running = state.jobs.some((j) => j.running || j.queued);
-  if (!running && state.lastRunning) {
-    if (state.course) refreshDetail();
+  if (!running && state.lastRunning && state.course && state.drawer.tab === "tasks") {
+    reloadDrawerTab("tasks", true);
   }
   state.lastRunning = running;
   const delay = running || initial ? 1500 : 6000;
@@ -868,22 +1249,36 @@ function bindEvents() {
   $("#addAccountForm").addEventListener("submit", addAccount);
   $("#loginAllBtn").onclick = loginAll;
   $("#refreshAccounts").onclick = () => refreshAccounts();
-  $("#refreshCourses").onclick = loadCourses;
-  $("#showEnded").onchange = loadCourses;
+  $("#refreshCourses").onclick = () => loadCourses(true);
+  $("#showEnded").onchange = () => loadCourses(true);
   $("#backAccounts").onclick = () => {
     $("#coursesSection").classList.add("hidden");
-    $("#detailSection").classList.add("hidden");
+    closeDrawer();
     state.accountId = null;
     state.course = null;
     state.chapters = [];
     renderAccounts();
   };
-  $("#backBtn").onclick = () => {
-    $("#detailSection").classList.add("hidden");
-    state.course = null;
-    state.chapters = [];
+  $("#drawerClose").onclick = closeDrawer;
+  $("#drawerMask").onclick = closeDrawer;
+  $("#drawerRefresh").onclick = () => {
+    if (!state.drawer.key) return;
+    state.drawerCache[state.drawer.key] = {};
+    reloadDrawerTab(state.drawer.tab || "overview");
   };
-  $("#refreshDetail").onclick = refreshDetail;
+  $("#drawerTabs").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-dtab]");
+    if (btn) showDrawerTab(btn.dataset.dtab);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeDrawer();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      poll(false);
+    }
+  });
   $("#workClose").onclick = closeWork;
   $("#workSubmit").onclick = submitWork;
   $("#workDialog").addEventListener("cancel", () => { state.work = null; });
@@ -893,15 +1288,6 @@ function bindEvents() {
   $("#jobFilter").onchange = () => {
     state.jobFilter = $("#jobFilter").value;
     renderJobs();
-  };
-  $("#watchAll").onclick = () => {
-    const c = state.course;
-    if (!c) return;
-    const batch = $("#allAccounts").checked;
-    const n = Number($("#concurrency").value) || 3;
-    const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
-    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点（视频 + 文档）？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，长视频会跑较久。\n并发越高越容易被风控。`)) return;
-    startJob({ chapterId: 0, jobIds: [], batch });
   };
 }
 

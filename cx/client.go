@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	stdhtml "html"
@@ -83,6 +85,12 @@ type Client struct {
 
 	tasksMu    sync.Mutex
 	tasksCache map[string]taskCacheEntry
+
+	cache *ttlCache
+
+	warmMu   sync.Mutex
+	lastWarm time.Time
+	requests atomic.Int64
 }
 
 // taskCacheEntry keeps the last chapter/task list of one course so the UI
@@ -128,9 +136,26 @@ type Course struct {
 	JobRate        float64 `json:"jobRate"`
 }
 
+// sharedTransport is reused by every account. Chaoxing serves plain HTTP/1.1,
+// so the default pool limit (2 idle connections per host) would force a fresh
+// TCP+TLS handshake for most of the 3-8 concurrent requests a watch job makes.
+var sharedTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment,
+	DialContext: (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          256,
+	MaxIdleConnsPerHost:   32,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
 func newHTTPClient() *http.Client {
 	jar, _ := cookiejar.New(nil)
-	return &http.Client{Jar: jar, Timeout: 40 * time.Second}
+	return &http.Client{Jar: jar, Transport: sharedTransport, Timeout: 40 * time.Second}
 }
 
 func New(phone, password string) *Client {
@@ -138,6 +163,7 @@ func New(phone, password string) *Client {
 		Phone:    phone,
 		Password: password,
 		http:     newHTTPClient(),
+		cache:    newTTLCache(),
 	}
 }
 
@@ -151,11 +177,19 @@ func (c *Client) resetSession() {
 	c.sessionMu.Lock()
 	c.http = newHTTPClient()
 	c.sessionMu.Unlock()
+	if c.cache != nil {
+		c.cache.invalidate("")
+	}
 }
 
 func (c *Client) HasCredentials() bool { return c.Phone != "" && c.Password != "" }
 
 func (c *Client) HTTP() *http.Client { return c.httpClient() }
+
+// Requests returns how many upstream HTTP requests this account has made.
+// It is shown in the dashboard summary so the drawer's request cost can be
+// compared live against other implementations.
+func (c *Client) Requests() int64 { return c.requests.Load() }
 
 // ---------------------------------------------------------------- encryption
 
@@ -349,6 +383,7 @@ func (c *Client) raw(method, u string, params, form url.Values, referer string) 
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
+	c.requests.Add(1)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, nil, err
@@ -427,6 +462,28 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 	return lastErr
 }
 
+// getJSONOnce performs a single JSON request without the HTML-challenge retry
+// loop. Dashboard tabs fetch many endpoints in parallel; retrying every one of
+// them would multiply the request burst that caused the challenge in the first
+// place. Errors are surfaced to the caller (the UI shows them inline).
+func (c *Client) getJSONOnce(u string, params url.Values, referer string, out any) error {
+	resp, body, err := c.get(u, params, referer)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &HTTPError{Code: resp.StatusCode, URL: u}
+	}
+	if looksLikeHTML(body) {
+		return htmlResponseError(u, body)
+	}
+	zeroValue(out)
+	if err := DecodeJSON(body, out); err != nil {
+		return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
+	}
+	return nil
+}
+
 func looksLikeHTML(data []byte) bool {
 	s := strings.TrimPrefix(strings.TrimSpace(string(data)), "\ufeff")
 	if s == "" {
@@ -439,10 +496,12 @@ func looksLikeHTML(data []byte) bool {
 	return strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html")
 }
 
+var htmlTitleRe = regexp.MustCompile(`(?is)<title>(.*?)</title>`)
+
 func htmlResponseError(u string, body []byte) error {
 	hint := ""
-	if m := regexp.MustCompile(`(?is)<title>(.*?)</title>`).FindStringSubmatch(string(body)); len(m) > 1 {
-		hint = strings.Join(strings.Fields(stdhtml.UnescapeString(m[1])), " ")
+	if m := htmlTitleRe.FindSubmatch(body); len(m) > 1 {
+		hint = strings.Join(strings.Fields(stdhtml.UnescapeString(string(m[1]))), " ")
 	}
 	if hint == "" {
 		hint = "HTML 页面"
@@ -501,6 +560,13 @@ func (c *Client) StuJobInfo(courses []Course) (map[int64]CourseJobInfo, error) {
 	if len(parts) == 0 {
 		return out, nil
 	}
+	key := "jobinfo:" + strings.Join(parts, ",")
+	return cacheDo(c.cache, key, 2*time.Minute, func() (map[int64]CourseJobInfo, error) {
+		return c.fetchStuJobInfo(parts)
+	})
+}
+
+func (c *Client) fetchStuJobInfo(parts []string) (map[int64]CourseJobInfo, error) {
 	var payload struct {
 		JobArray []struct {
 			ClazzID        int64   `json:"clazzId"`
@@ -514,6 +580,7 @@ func (c *Client) StuJobInfo(courses []Course) (map[int64]CourseJobInfo, error) {
 		"https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction", &payload); err != nil {
 		return nil, err
 	}
+	out := make(map[int64]CourseJobInfo, len(payload.JobArray))
 	for _, j := range payload.JobArray {
 		out[j.ClazzID] = CourseJobInfo{
 			ClazzID:        j.ClazzID,
@@ -526,6 +593,10 @@ func (c *Client) StuJobInfo(courses []Course) (map[int64]CourseJobInfo, error) {
 }
 
 func (c *Client) Courses() ([]Course, error) {
+	return cacheDo(c.cache, "courses", 2*time.Minute, c.fetchCourses)
+}
+
+func (c *Client) fetchCourses() ([]Course, error) {
 	var payload struct {
 		ChannelList []struct {
 			Content struct {
@@ -600,25 +671,31 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 		"clazzid":  {i64(clazzID)},
 		"cpi":      {i64(cpi)},
 	}
-	_, body, err := c.get(stat+"/study-data/index", params, "https://i.chaoxing.com/base")
+	resp, body, err := c.get(stat+"/study-data/index", params, "https://i.chaoxing.com/base")
 	if err != nil {
 		return nil, err
 	}
+	page := stat + "/study-data/index?courseid=" + i64(courseID) +
+		"&clazzid=" + i64(clazzID) + "&cpi=" + i64(cpi)
+	// Python uses the final URL after redirects as the Referer, which is what
+	// the real page does. A constructed URL can differ after a redirect.
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		page = resp.Request.URL.String()
+	}
 	html := string(body)
-	grab := func(re string) string {
-		m := regexp.MustCompile(re).FindStringSubmatch(html)
+	grab := func(re *regexp.Regexp) string {
+		m := re.FindStringSubmatch(html)
 		if len(m) > 1 {
 			return m[1]
 		}
 		return ""
 	}
 	return &StatContext{
-		PEnc:    grab(`id="pEnc"[^>]*value="([^"]*)"`),
-		JobEnc:  grab(`var jobEnc = '([^']*)'`),
-		OpenC:   grab(`var openc = '([^']*)'`),
+		PEnc:    grab(statPEncRe),
+		JobEnc:  grab(statJobEncRe),
+		OpenC:   grab(statOpenCRe),
 		Context: "/stat2",
-		Page: stat + "/study-data/index?courseid=" + i64(courseID) +
-			"&clazzid=" + i64(clazzID) + "&cpi=" + i64(cpi),
+		Page:    page,
 	}, nil
 }
 
@@ -683,16 +760,28 @@ type ChapterTasks struct {
 var (
 	taskSummaryRe = regexp.MustCompile(`(?s)共\s*(\d+)\s*个学习资源.*?<span>\s*(\d+)\s*</span>\s*个任务点.*?<span>\s*(\d+)\s*</span>\s*个已完成`)
 	taskEncRe     = regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`)
+	statPEncRe    = regexp.MustCompile(`id="pEnc"[^>]*value="([^"]*)"`)
+	statJobEncRe  = regexp.MustCompile(`var jobEnc = '([^']*)'`)
+	statOpenCRe   = regexp.MustCompile(`var openc = '([^']*)'`)
+	cardCountRe   = regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`)
+	attRTRe       = regexp.MustCompile(`-rt_([1d])`)
 )
 
 // CourseSummary reads the task/resource totals and the course `enc` from the
 // stat2 task page. It is used by the course detail header.
 func (c *Client) CourseSummary(courseID, clazzID, cpi int64) (*CourseSummary, error) {
-	ctx, err := c.StatContext(courseID, clazzID, cpi)
+	ctx, err := c.statContextCached(courseID, clazzID, cpi)
 	if err != nil {
 		return nil, err
 	}
-	return c.taskSummary(courseID, clazzID, cpi, ctx)
+	return c.taskSummaryCached(courseID, clazzID, cpi, ctx)
+}
+
+func (c *Client) taskSummaryCached(courseID, clazzID, cpi int64, ctx *StatContext) (*CourseSummary, error) {
+	key := fmt.Sprintf("task-summary:%d:%d", courseID, clazzID)
+	return cacheDo(c.cache, key, 5*time.Minute, func() (*CourseSummary, error) {
+		return c.taskSummary(courseID, clazzID, cpi, ctx)
+	})
 }
 
 func (c *Client) taskSummary(courseID, clazzID, cpi int64, ctx *StatContext) (*CourseSummary, error) {
@@ -830,6 +919,34 @@ func (c *Client) storeTasks(key string, chapters []ChapterTasks) {
 	c.tasksCache[key] = taskCacheEntry{at: time.Now(), chapters: chapters}
 }
 
+// InvalidateTasks drops the cached task list of one course so the next read
+// hits the progress API again (used by the drawer's refresh button).
+func (c *Client) InvalidateTasks(courseID, clazzID, cpi int64) {
+	key := fmt.Sprintf("%d/%d/%d", courseID, clazzID, cpi)
+	c.tasksMu.Lock()
+	delete(c.tasksCache, key)
+	delete(c.tasksCache, key+"|view")
+	c.tasksMu.Unlock()
+}
+
+// taskViewCacheTTL is the read-only drawer cache. The watch job keeps the
+// shorter 20s cache, but re-opening the tab should not re-scrape every page.
+const taskViewCacheTTL = 4 * time.Minute
+
+// TaskPointsCachedForView is the drawer read path. It reuses a longer cache
+// than the watch path and falls back to the normal cache/network on a miss.
+func (c *Client) TaskPointsCachedForView(courseID, clazzID, cpi int64) ([]ChapterTasks, bool, error) {
+	key := fmt.Sprintf("%d/%d/%d|view", courseID, clazzID, cpi)
+	if entry, ok := c.cachedTasks(key, taskViewCacheTTL); ok {
+		return entry, false, nil
+	}
+	chapters, stale, err := c.TaskPointsCached(courseID, clazzID, cpi)
+	if err == nil {
+		c.storeTasks(key, chapters)
+	}
+	return chapters, stale, err
+}
+
 // taskPoints walks the paginated progress API. Chaoxing serves an HTML
 // challenge page when it is hit too fast, so a failed page is retried with a
 // fresh stat2 token instead of restarting the whole course.
@@ -878,7 +995,9 @@ func (c *Client) taskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error
 		}
 		// Space out requests: a tight burst is what triggers the challenge page.
 		if p > 1 && retries == 0 {
-			time.Sleep(200*time.Millisecond + time.Duration(p%3)*70*time.Millisecond)
+			// Light pacing only: the dashboard proves tight page bursts are
+			// fine, so keep this short to avoid adding seconds to large courses.
+			time.Sleep(80*time.Millisecond + time.Duration(p%3)*40*time.Millisecond)
 		}
 		var pg page
 		params := url.Values{
@@ -975,10 +1094,29 @@ type Attachment struct {
 func (a Attachment) Passed() bool { return a.IsPassed != nil && *a.IsPassed }
 
 // ChapterAttachments fetches every card in a chapter and returns the
-// attachments found in mArg.
+// attachments found in mArg. Results are cached briefly per chapter: a watch
+// job usually has several task points in the same chapter, and each fetch is
+// 4-6 HTTP requests (stat context, task summary, studentstudyAjax, cards...).
 func (c *Client) ChapterAttachments(courseID, clazzID, cpi, chapterID int64) ([]Attachment, error) {
-	atts, _, err := c.chapterCards(courseID, clazzID, cpi, chapterID)
+	atts, _, err := c.chapterCardsCached(courseID, clazzID, cpi, chapterID)
 	return atts, err
+}
+
+type chapterCardsBundle struct {
+	atts     []Attachment
+	defaults map[string]any
+}
+
+func (c *Client) chapterCardsCached(courseID, clazzID, cpi, chapterID int64) ([]Attachment, map[string]any, error) {
+	key := fmt.Sprintf("cards:%d:%d:%d:%d", courseID, clazzID, cpi, chapterID)
+	b, err := cacheDo(c.cache, key, 90*time.Second, func() (chapterCardsBundle, error) {
+		atts, defaults, err := c.chapterCards(courseID, clazzID, cpi, chapterID)
+		return chapterCardsBundle{atts: atts, defaults: defaults}, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.atts, b.defaults, nil
 }
 
 // chapterCards returns the chapter's attachments together with the mArg
@@ -1001,7 +1139,7 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 	}
 	_ = resp
 	cardCount := 0
-	if m := regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`).FindSubmatch(body); len(m) > 1 {
+	if m := cardCountRe.FindSubmatch(body); len(m) > 1 {
 		cardCount, _ = strconv.Atoi(string(m[1]))
 	}
 	if cardCount < 1 {
@@ -1117,7 +1255,7 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		a.RT = strOf(prop["rt"])
 	}
 	if a.RT == "" {
-		if mm := regexp.MustCompile(`-rt_([1d])`).FindStringSubmatch(a.OtherInfo); len(mm) > 1 {
+		if mm := attRTRe.FindStringSubmatch(a.OtherInfo); len(mm) > 1 {
 			if mm[1] == "d" {
 				a.RT = "0.9"
 			} else {
@@ -1140,18 +1278,25 @@ func stripCourseID(other string) string {
 
 // StudyPageURL is the original chapter study page (useful as a browser link).
 func (c *Client) StudyPageURL(courseID, clazzID, cpi, chapterID int64) string {
-	ctx, _ := c.StatContext(courseID, clazzID, cpi)
+	ctx, err := c.statContextCached(courseID, clazzID, cpi)
+	if err != nil || ctx == nil {
+		ctx = &StatContext{}
+	}
 	enc := c.courseEnc(courseID, clazzID, cpi, ctx)
 	return fmt.Sprintf("%s/mycourse/studentstudy?chapterId=%d&courseId=%d&clazzid=%d&enc=%s&mooc2=1&cpi=%d&openc=%s",
 		mooc1, chapterID, courseID, clazzID, enc, cpi, ctx.OpenC)
 }
 
 func (c *Client) courseEnc(courseID, clazzID, cpi int64, ctx *StatContext) string {
-	st, err := c.taskSummary(courseID, clazzID, cpi, ctx)
-	if err != nil {
-		return ""
-	}
-	return st.Enc
+	key := fmt.Sprintf("course-enc:%d:%d", courseID, clazzID)
+	enc, _ := cacheDo(c.cache, key, 5*time.Minute, func() (string, error) {
+		st, err := c.taskSummary(courseID, clazzID, cpi, ctx)
+		if err != nil {
+			return "", nil // never cache transient failures
+		}
+		return st.Enc, nil
+	})
+	return enc
 }
 
 // MarkDocument completes a document task point. Unlike videos this is a single

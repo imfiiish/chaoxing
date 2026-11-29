@@ -121,10 +121,11 @@ type AccountView struct {
 }
 
 type HubSummary struct {
-	Accounts   int `json:"accounts"`
-	LoggedIn   int `json:"loggedIn"`
-	ActiveJobs int `json:"activeJobs"`
-	TotalJobs  int `json:"totalJobs"`
+	Accounts   int   `json:"accounts"`
+	LoggedIn   int   `json:"loggedIn"`
+	ActiveJobs int   `json:"activeJobs"`
+	TotalJobs  int   `json:"totalJobs"`
+	Requests   int64 `json:"requests"`
 }
 
 // Hub owns every configured account.
@@ -265,17 +266,26 @@ func (h *Hub) Summary() HubSummary {
 		active, total := a.manager.Stats()
 		s.ActiveJobs += active
 		s.TotalJobs += total
+		s.Requests += a.client.Requests()
 	}
 	return s
 }
 
-// Jobs returns snapshots from every account, newest first.
+// Jobs returns snapshots from every account, newest first. The list endpoint
+// only carries the most recent log lines; the per-job endpoint returns the
+// full log. This keeps a 1.5s poll small even after long runs.
 func (h *Hub) Jobs() []cx.JobSnapshot {
 	var out []cx.JobSnapshot
 	for _, a := range h.List() {
 		out = append(out, a.manager.List()...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	const listLogLimit = 120
+	for i := range out {
+		if len(out[i].Logs) > listLogLimit {
+			out[i].Logs = out[i].Logs[len(out[i].Logs)-listLogLimit:]
+		}
+	}
 	return out
 }
 

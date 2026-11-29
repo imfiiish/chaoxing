@@ -57,41 +57,6 @@
       <div id="courseGrid" class="course-grid"></div>
     </section>
 
-    <section id="detailSection" class="hidden">
-      <div class="section-head">
-        <div>
-          <button id="backBtn" class="ghost small">← 返回课程</button>
-          <h2 id="detailTitle"></h2>
-          <p id="detailSub" class="muted"></p>
-        </div>
-        <div class="row">
-          <label class="inline">并发
-            <select id="concurrency">
-              <option value="2">2 个任务</option>
-              <option value="3" selected>3 个任务</option>
-              <option value="4">4 个任务</option>
-              <option value="5">5 个任务</option>
-              <option value="6">6 个任务</option>
-            </select>
-          </label>
-          <label class="inline">视频心跳间隔
-            <select id="interval">
-              <option value="60" selected>60 秒（推荐）</option>
-              <option value="45">45 秒</option>
-              <option value="30">30 秒</option>
-            </select>
-          </label>
-          <label class="toggle" title="对每个已登录账号分别启动同一门课程">
-            <input id="allAccounts" type="checkbox" /> 所有账号一起刷
-          </label>
-          <button id="watchAll" class="primary">刷完本课程任务点</button>
-          <button id="refreshDetail" class="ghost">刷新进度</button>
-        </div>
-      </div>
-      <div id="detailSummary" class="summary"></div>
-      <div id="chapterList" class="chapters"></div>
-    </section>
-
     <section id="jobsSection">
       <div class="section-head">
         <div>
@@ -107,6 +72,21 @@
       <div id="jobList" class="jobs"></div>
     </section>
   </main>
+
+  <div id="drawerMask" class="drawer-mask"></div>
+  <aside id="courseDrawer" class="drawer" aria-label="课程详情">
+    <div class="drawer-head">
+      <img id="drawerCover" class="drawer-cover" alt="" hidden />
+      <div class="grow">
+        <h2 id="drawerTitle">课程详情</h2>
+        <p id="drawerSub" class="muted"></p>
+      </div>
+      <button id="drawerRefresh" class="ghost small" type="button" title="清空本课程缓存并重新加载当前标签">刷新</button>
+      <button id="drawerClose" class="ghost small" type="button" title="关闭">✕</button>
+    </div>
+    <nav id="drawerTabs" class="drawer-tabs"></nav>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
 
   <dialog id="workDialog" class="work-dialog">
     <div class="work-head">

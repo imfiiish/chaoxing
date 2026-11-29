@@ -44,6 +44,12 @@ func main() {
 	mux.HandleFunc("POST /api/accounts/{id}/logout", handleAccountLogout)
 	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/overview", handleCourseOverview)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/works", handleCourseWorks)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/exams", handleCourseExams)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/chapter-exams", handleCourseChapterExams)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/signs", handleCourseSigns)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/activities", handleCourseActivities)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/attachments", handleAccountAttachments)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}", handleWorkPage)
 	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit", handleWorkSubmit)
@@ -154,6 +160,9 @@ func handleAccountCourses(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if r.URL.Query().Get("refresh") == "1" {
+		acct.client.InvalidateCourses()
+	}
 	courses, err := acct.client.Courses()
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -175,7 +184,142 @@ func handleAccountCourses(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, c)
 	}
+	// Warm the overview stats in the background, like the Python dashboard's
+	// /api/overview prefetch, so the first drawer open hits a warm cache.
+	go acct.client.WarmCourseStats(out)
 	writeJSON(w, 200, map[string]any{"items": out, "total": len(out)})
+}
+
+// courseParams parses the shared {courseId}/{clazzId} route values and the
+// optional ?cpi= query. When cpi is missing it is resolved from the cached
+// course list, so the drawer can open with a single request.
+func courseParams(w http.ResponseWriter, r *http.Request, needCpi bool) (*Account, int64, int64, int64, bool) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return nil, 0, 0, 0, false
+	}
+	courseID, _ := strconv.ParseInt(r.PathValue("courseId"), 10, 64)
+	clazzID, _ := strconv.ParseInt(r.PathValue("clazzId"), 10, 64)
+	cpi, _ := strconv.ParseInt(r.URL.Query().Get("cpi"), 10, 64)
+	if courseID == 0 || clazzID == 0 {
+		writeErr(w, 400, "缺少课程参数")
+		return nil, 0, 0, 0, false
+	}
+	if cpi == 0 {
+		if base, found := acct.client.CourseDetail(courseID, clazzID); found {
+			cpi = base.Cpi
+		}
+	}
+	if needCpi && cpi == 0 {
+		writeErr(w, 400, "缺少课程参数 cpi")
+		return nil, 0, 0, 0, false
+	}
+	if r.URL.Query().Get("refresh") == "1" {
+		acct.client.InvalidateCourse(courseID, clazzID)
+		if cpi != 0 {
+			acct.client.InvalidateTasks(courseID, clazzID, cpi)
+		}
+	}
+	return acct, courseID, clazzID, cpi, true
+}
+
+func writeCXError(w http.ResponseWriter, err error) {
+	if errors.Is(err, cx.ErrAuth) {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	writeErr(w, http.StatusBadGateway, err.Error())
+}
+
+// handleCourseOverview returns the overview tab: course base info + the stat2
+// study-record modules. Works/exams/signs are loaded lazily by their own tabs.
+func handleCourseOverview(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, false)
+	if !ok {
+		return
+	}
+	base, _ := acct.client.CourseDetail(courseID, clazzID)
+	if cpi == 0 {
+		cpi = base.Cpi
+	}
+	if cpi == 0 {
+		writeErr(w, 400, "缺少课程参数 cpi")
+		return
+	}
+	stats, err := acct.client.CourseStats(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"course": base,
+		"stats":  stats,
+	})
+}
+
+func handleCourseWorks(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.Works(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func handleCourseExams(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.Exams(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func handleCourseChapterExams(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.ChapterExams(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func handleCourseSigns(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.Signs(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func handleCourseActivities(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.Activities(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
 }
 
 func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +334,11 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少课程参数")
 		return
 	}
-	chapters, stale, err := acct.client.TaskPointsCached(courseID, clazzID, cpi)
+	if r.URL.Query().Get("refresh") == "1" {
+		acct.client.InvalidateTasks(courseID, clazzID, cpi)
+		acct.client.InvalidateCourse(courseID, clazzID)
+	}
+	chapters, stale, err := acct.client.TaskPointsCachedForView(courseID, clazzID, cpi)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return

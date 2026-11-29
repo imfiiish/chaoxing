@@ -51,6 +51,7 @@ cd chaoxing
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
+| 课程右栏 | 点开课程弹出右侧抽屉，分「概览 / 任务点 / 作业 / 考试 / 章节测验 / 签到 / 互动」7 个标签，按需加载 |
 | 章节测验作答 | 单独列出章节测验 / 作业，显示状态与得分；可在线读题、手动选择答案并提交判分（不猜答案） |
 | 反爬字体解码 | 章节测验的题目文字用子集字体混淆，服务端按字形比对自动还原成明文，可直接阅读 / 复制 / 交给 AI |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
@@ -152,6 +153,12 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | POST | `/api/accounts/{id}/logout` | 退出 |
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=` | 视频 / 文档任务点 + 课程任务总数 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/overview?cpi=` | 课程概览（stat2 学习记录 + 待办） |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works?cpi=` | 作业列表 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams?cpi=` | 考试列表 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/chapter-exams?cpi=` | 章节测验列表（含得分） |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/signs?cpi=` | 签到统计 + 每次签到记录 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/activities?cpi=` | 课堂互动（签到 / 抢答 / 投票 / 问卷 …） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/attachments?cpi=&chapterId=` | 章节资源（调试） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | 读取测验题目（反爬字体自动解码，失败则回退原字体渲染） |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"题目id":"A"}}` 提交测验 |
@@ -160,6 +167,27 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/jobs/{id}` | 单个任务 |
 | POST | `/api/jobs/{id}/stop` | 停止任务 |
 | GET | `/api/img?u=` | 图片代理（域名白名单） |
+
+课程标签页都支持 `&refresh=1` 跳过服务端缓存；`/courses?refresh=1` 同理。
+
+### 网络请求优化
+
+- **`pEnc` 用对地方**：`study-data/*`、`chapter-exam/*` 用学习记录页 HTML 里的 `pEnc`；
+  只有 `task/s/index` 和 `progress/detail` 用 `jobEnc`（`temp/04_StudyData.md` / `06_ProgressDetail.md`）。
+  用错 token 会拿到 HTML 提示页，看起来像风控。
+- 课程列表 / `stu-job-info` 缓存 2 分钟，`study-data` 概览 3 分钟，作业 / 考试 / 签到 / 互动 2 分钟，
+  `stat2` token 与课程 `enc` 5 分钟；同一个 key 的并发请求合并成一次（singleflight）。
+- 课程列表返回后，后台最多预取 12 门进行中课程的概览（2 路并发，2 分钟冷却），
+  打开课程右栏时直接命中缓存——与 `chaoxing-dashboard` 的 `/api/overview` 预热行为一致。
+- 右栏打开时只请求「概览」，其余标签首次点击才加载，切回不会重复请求；
+  标签接口使用单次请求，不再为 HTML 提示页等待 2s/6s 重试。
+- 任务点有两级缓存：刷课任务用 20 秒（保证状态新鲜），右栏阅读用 4 分钟（避免重复翻页）；
+  「刷新进度」会同时失效两者。
+- 章节卡片按「课程 + 章节」缓存 90 秒：同一章多个视频不再重复 4–6 个请求（学习页 token + 卡片列表）。
+- 概览只取实际展示的 7 个 `study-data/*` 模块（最多 6 路并行），单个失败只在该模块显示错误，不拖垮整页。
+- `/api/jobs` 列表只返回最近 120 条日志（单任务详情仍为全量），前端轮询在后台标签页降频到 15 秒。
+- 任务历史每个账号最多保留 60 个，避免长期运行后任务看板和内存无限增长。
+- 顶部状态栏显示累计「上游请求」数（`/api/status` 的 `requests`），方便和 Python 看板对比。
 
 启动任务示例：
 
