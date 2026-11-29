@@ -351,23 +351,26 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 	}
 	chapters := taskPage.Chapters
 	type chapterOut struct {
-		ID           int64          `json:"id"`
-		Label        string         `json:"label"`
-		Name         string         `json:"name"`
-		CombineName  string         `json:"combineName"`
-		Finished     int            `json:"finished"`
-		Total        int            `json:"total"`
-		WorkFinished int            `json:"workFinished"`
-		WorkTotal    int            `json:"workTotal"`
-		Videos       []cx.VideoTask `json:"videos"`
-		Works        []cx.VideoTask `json:"works"`
+		ID            int64          `json:"id"`
+		Label         string         `json:"label"`
+		Name          string         `json:"name"`
+		CombineName   string         `json:"combineName"`
+		Finished      int            `json:"finished"`
+		Total         int            `json:"total"`
+		WorkFinished  int            `json:"workFinished"`
+		WorkTotal     int            `json:"workTotal"`
+		OtherFinished int            `json:"otherFinished"`
+		OtherTotal    int            `json:"otherTotal"`
+		Videos        []cx.VideoTask `json:"videos"`
+		Works         []cx.VideoTask `json:"works"`
+		Others        []cx.VideoTask `json:"others"`
 	}
 	var out []chapterOut
 	// The progress detail API can return the same chapter more than once when
 	// its tasks span pages. Merge by chapter id instead of showing duplicates.
 	index := map[int64]int{}
 	for _, ch := range chapters {
-		var vids, works []cx.VideoTask
+		var vids, works, others []cx.VideoTask
 		for _, t := range ch.Tasks {
 			if t.Type == "" {
 				t.Type = "视频"
@@ -377,33 +380,42 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 				vids = append(vids, t)
 			case isWorkTask(t):
 				works = append(works, t)
+			default:
+				// 音频 / 图书 / 直播等：展示但不自动刷。
+				others = append(others, t)
 			}
 		}
-		if len(vids) == 0 && len(works) == 0 {
+		if len(vids) == 0 && len(works) == 0 && len(others) == 0 {
 			continue
 		}
 		if i, ok := index[ch.ID]; ok {
 			out[i].Videos = append(out[i].Videos, vids...)
 			out[i].Works = append(out[i].Works, works...)
+			out[i].Others = append(out[i].Others, others...)
 			continue
 		}
 		index[ch.ID] = len(out)
 		out = append(out, chapterOut{
 			ID: ch.ID, Label: ch.Label, Name: ch.Name, CombineName: ch.CombineName,
-			Videos: vids, Works: works,
+			Videos: vids, Works: works, Others: others,
 		})
 	}
 	finished, total := 0, 0
 	workFinished, workTotal := 0, 0
+	otherFinished, otherTotal := 0, 0
 	for i := range out {
 		out[i].Finished = countDone(out[i].Videos)
 		out[i].Total = len(out[i].Videos)
 		out[i].WorkFinished = countDone(out[i].Works)
 		out[i].WorkTotal = len(out[i].Works)
+		out[i].OtherFinished = countDone(out[i].Others)
+		out[i].OtherTotal = len(out[i].Others)
 		finished += out[i].Finished
 		total += out[i].Total
 		workFinished += out[i].WorkFinished
 		workTotal += out[i].WorkTotal
+		otherFinished += out[i].OtherFinished
+		otherTotal += out[i].OtherTotal
 	}
 	// Resource/task totals come from the stat2 task page; failure to load them
 	// must not hide the task-point list below.
@@ -416,6 +428,7 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 		"summary": map[string]any{
 			"finished": finished, "total": total,
 			"workFinished": workFinished, "workTotal": workTotal,
+			"otherFinished": otherFinished, "otherTotal": otherTotal,
 		},
 		"courseSummary":      courseSummary,
 		"page":               taskPage.Page,

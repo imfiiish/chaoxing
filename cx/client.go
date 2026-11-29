@@ -40,6 +40,7 @@ const (
 	stat     = "https://stat2-ans.chaoxing.com"
 	statAPI  = stat + "/stat2"
 	videoRef = mooc1 + "/ananas/modules/video/index.html?v=2026-1113-2201"
+	audioRef = mooc1 + "/ananas/modules/audio/index.html"
 	pdfRef   = mooc1 + "/ananas/modules/pdf/index.html"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -1553,6 +1554,15 @@ type VideoStatus struct {
 }
 
 func (c *Client) VideoStatus(objectID string) (*VideoStatus, error) {
+	return c.mediaStatus(objectID, videoRef)
+}
+
+// AudioStatus is VideoStatus with the audio player Referer.
+func (c *Client) AudioStatus(objectID string) (*VideoStatus, error) {
+	return c.mediaStatus(objectID, audioRef)
+}
+
+func (c *Client) mediaStatus(objectID, referer string) (*VideoStatus, error) {
 	me, err := c.Me()
 	if err != nil {
 		return nil, err
@@ -1564,11 +1574,11 @@ func (c *Client) VideoStatus(objectID string) (*VideoStatus, error) {
 		"_dc":  {strconv.FormatInt(time.Now().UnixMilli(), 10)},
 	}
 	var st VideoStatus
-	if err := c.getJSON(mooc1+"/ananas/status/"+url.PathEscape(objectID), params, videoRef, &st); err != nil {
+	if err := c.getJSON(mooc1+"/ananas/status/"+url.PathEscape(objectID), params, referer, &st); err != nil {
 		return nil, err
 	}
 	if st.DToken == "" {
-		return nil, errors.New("无法获取视频播放凭证")
+		return nil, errors.New("无法获取播放凭证")
 	}
 	return &st, nil
 }
@@ -1589,6 +1599,7 @@ type VideoLogParams struct {
 	PlayingTime         int
 	IsDrag              int
 	RT                  string
+	DType               string // Video (default) or Audio
 }
 
 type VideoLogResult struct {
@@ -1633,7 +1644,6 @@ func (c *Client) SendVideoLog(p VideoLogParams) (*VideoLogResult, error) {
 		"view":             {"pc"},
 		"enc":              {enc},
 		"rt":               {rt},
-		"dtype":            {"Video"},
 		"_t":               {strconv.FormatInt(time.Now().UnixMilli(), 10)},
 		"attDuration":      {strconv.Itoa(p.AttDuration)},
 		"attDurationEnc":   {p.AttDurationEnc},
@@ -1642,9 +1652,18 @@ func (c *Client) SendVideoLog(p VideoLogParams) (*VideoLogResult, error) {
 	if p.VideoFaceCaptureEnc != "" {
 		params.Set("videoFaceCaptureEnc", p.VideoFaceCaptureEnc)
 	}
+	dtype := p.DType
+	if dtype == "" {
+		dtype = "Video"
+	}
+	params.Set("dtype", dtype)
+	referer := videoRef
+	if dtype == "Audio" {
+		referer = audioRef
+	}
 	u := fmt.Sprintf("%s/mooc-ans/multimedia/log/a/%d/%s", mooc1, p.Cpi, url.PathEscape(p.DToken))
 	var out VideoLogResult
-	if err := c.getJSON(u, params, videoRef, &out); err != nil {
+	if err := c.getJSON(u, params, referer, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

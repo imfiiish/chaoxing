@@ -144,35 +144,36 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 		type endpoint struct {
 			key, path string
 			params    url.Values
+			post      bool
 		}
 		endpoints := []endpoint{
-			{"job", "job", noUT},
-			{"work", "work", noUT},
-			{"test", "test", noUT},
-			{"point", "point", common},
-			{"groupTask", "groupTask", common},
-			{"weekPv", "weekPv", noUT},
-			{"videoTest", "videoTest", common},
-			{"score", "score", scoreParams},
+			{"job", "job", noUT, false},
+			{"work", "work", noUT, false},
+			{"test", "test", noUT, false},
+			{"point", "point", common, true},
+			{"groupTask", "groupTask", common, false},
+			{"weekPv", "weekPv", noUT, false},
+			{"videoTest", "videoTest", common, false},
+			{"score", "score", scoreParams, false},
 		}
 		if ctx.HaveLivePlaybackTime {
-			endpoints = append(endpoints, endpoint{"live", "live", common})
+			endpoints = append(endpoints, endpoint{"live", "live", common, true})
 		}
 		if ctx.ShowCxClass {
-			endpoints = append(endpoints, endpoint{"cxclass", "cxclass", common})
+			endpoints = append(endpoints, endpoint{"cxclass", "cxclass", common, true})
 		}
 		if ctx.ShowSelfExam {
-			endpoints = append(endpoints, endpoint{"selfExam", "self-exam", common})
+			endpoints = append(endpoints, endpoint{"selfExam", "self-exam", common, false})
 		}
 		if ctx.V == 3 {
 			endpoints = append(endpoints,
-				endpoint{"nearTask", "nearTask", noUT},
-				endpoint{"behindTask", "behindTask", noUT},
-				endpoint{"weekTask", "weekTask", noUT},
-				endpoint{"importWeekTask", "importWeekTask", noUT},
+				endpoint{"nearTask", "nearTask", noUT, false},
+				endpoint{"behindTask", "behindTask", noUT, false},
+				endpoint{"weekTask", "weekTask", noUT, false},
+				endpoint{"importWeekTask", "importWeekTask", noUT, false},
 			)
 			if !ctx.IsDigitalTextbook {
-				endpoints = append(endpoints, endpoint{"aiEvaluateStat", "ai-evaluate-stat", common})
+				endpoints = append(endpoints, endpoint{"aiEvaluateStat", "ai-evaluate-stat", common, false})
 			}
 		}
 
@@ -188,7 +189,13 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 				defer func() { <-sem }()
 				var payload map[string]any
 				var res any
-				if err := c.getJSONOnce(statAPI+"/study-data/"+ep.path, ep.params, ctx.Page, &payload); err != nil {
+				var err error
+				if ep.post {
+					err = c.postJSON(statAPI+"/study-data/"+ep.path, nil, ep.params, ctx.Page, &payload)
+				} else {
+					err = c.getJSONOnce(statAPI+"/study-data/"+ep.path, ep.params, ctx.Page, &payload)
+				}
+				if err != nil {
 					res = errorBox(err)
 				} else {
 					res = payload
@@ -226,6 +233,12 @@ func (c *Client) CourseStats(courseID, clazzID, cpi int64) (map[string]any, erro
 			form := cloneValues(noUT)
 			form.Set("finishData", buildFinishData(out, ctx))
 			_, _, _ = c.post(statAPI+"/study-data/studyTaskRemind", nil, form, ctx.Page)
+		}
+		// 综合成绩页：权重、我的分、班级平均分、排名、作业加权/线下成绩说明。
+		if overall, serr := c.OverallScore(courseID, clazzID, cpi); serr == nil {
+			out["overallScore"] = overall
+		} else {
+			out["overallScore"] = errorBox(serr)
 		}
 		return out, nil
 	})
@@ -311,7 +324,13 @@ func (c *Client) ChapterExams(courseID, clazzID, cpi int64) (map[string]any, err
 				"score":            pick(row, "actualScore"),
 				"scoreStr":         pick(row, "scoreStr"),
 				"statusStr":        pick(row, "statusStr"),
+				"status":           pick(row, "status"),
+				"fullScore":        pick(row, "fullScore"),
+				"reviewUserName":   pick(row, "reviewUserName", "markPerson"),
+				"questionNum":      pick(row, "questionNum"),
 				"redoHighestScore": pick(row, "redoHighestScore"),
+				"redoUnSubmit":     pick(row, "redoUnSubmit"),
+				"workAnswerId":     pick(row, "workAnswerId"),
 				"chapterId":        pick(row, "chapterId"),
 				"workId":           pick(row, "workId"),
 			})
@@ -436,6 +455,8 @@ func (c *Client) Exams(courseID, clazzID, cpi int64) (map[string]any, error) {
 				"submitTime":  pick(e, "submitTime"),
 				"totalScore":  pick(e, "totalScore", "score"),
 				"score":       pick(e, "getScore", "examScore"),
+				"questionNum": pick(e, "questionNum"),
+				"markPerson":  pick(e, "markPerson"),
 			})
 		}
 		if total == nil {

@@ -643,6 +643,12 @@ function paintOverviewTab(data) {
   const weekPv = (stats.weekPv && stats.weekPv.data) || {};
   const live = stats.live || {};
   const group = (stats.groupTask && stats.groupTask.data) || {};
+  const videoTest = (stats.videoTest && stats.videoTest.data) || {};
+  const aiEval = (stats.aiEvaluateStat && stats.aiEvaluateStat.data) || {};
+  const selfExam = (stats.selfExam && stats.selfExam.data) || {};
+  const cxclass = stats.cxclass || {};
+  const weekTask = (stats.weekTask && stats.weekTask.data) || {};
+  const importWeek = (stats.importWeekTask && stats.importWeekTask.data) || {};
   const scoreBox = (stats.score && stats.score.data) || {};
   const myScore = scoreBox.score || {};
   const weight = scoreBox.weight || {};
@@ -654,18 +660,57 @@ function paintOverviewTab(data) {
   const sectionChips = weightList
     .map((x) => `<span class="pill">${esc(x.name)} ${num(x.value)}</span>`)
     .join("");
+  const overall = stats.overallScore && !stats.overallScore.error ? stats.overallScore : null;
+  const overallWeights = (overall && overall.weights) || {};
+  const overallMy = (overall && overall.myPoints) || {};
+  const overallAvg = (overall && overall.averagePoints) || {};
+  const overallKeys = Array.from(new Set([
+    ...Object.keys(overallWeights), ...Object.keys(overallMy), ...Object.keys(overallAvg),
+  ])).filter((k) => WEIGHT_NAME[k] || k === "score");
+  const overallRows = overallKeys.map((k) => `<tr>
+      <td>${esc(k === "score" ? "总分" : (WEIGHT_NAME[k] || k))}</td>
+      <td class="num">${num(overallWeights[k])}%</td>
+      <td class="num">${num(overallMy[k])}</td>
+      <td class="num">${num(overallAvg[k])}</td>
+    </tr>`).join("");
+  const rankText = overall && overall.showRank
+    ? `${num(overall.rank)} / ${num(overall.studentCount)}` : "";
+  const workDetail = (overall && overall.workDetail) || {};
+  const workDetails = Array.isArray(workDetail.details) ? workDetail.details : [];
+  const weightDetail = (overall && Array.isArray(overall.weightDetail)) ? overall.weightDetail : [];
   const coursesState = course.state === 0 || course.state === undefined;
   const todos = [
     ...((stats.behindTask && stats.behindTask.data) || []),
     ...((stats.nearTask && stats.nearTask.data) || []),
   ];
+  const weekTasks = Array.isArray(weekTask.resultList) ? weekTask.resultList : [];
+  const importTasks = Array.isArray(importWeek.resultList) ? importWeek.resultList : [];
+  const pvParts = (weekPv.dates || []).map((d, i) =>
+    `${d}: ${num((weekPv.counts || [])[i])}`).join(" · ");
+  const taskListHTML = (list, emptyText) => list.length
+    ? `<div class="drawer-list">${list.map((t) => {
+        const done = !!(t.isFinish || t.finish);
+        const meta = [
+          t.chapterName || "",
+          t.questionNum ? `${t.questionNum} 题` : "",
+          t.score !== undefined && t.score !== null ? `得分 ${num(t.score)}${t.totalScore ? `/${num(t.totalScore)}` : ""}` : "",
+        ].filter(Boolean).join(" · ");
+        const stateText = done ? "已完成" : (t.overdue ? "已逾期" : "未完成");
+        return `<div class="drawer-row">
+          <span class="pill ${done ? "good" : "warn"}">${esc(TYPE_NAME[t.eventType] || t.eventType || "任务")}</span>
+          <div class="grow"><div class="title">${esc(t.name || "任务")}</div>
+            <div class="meta">${esc(meta || "—")}</div></div>
+          <span class="pill ${done ? "good" : (t.overdue ? "warn" : "")}">${stateText}</span>
+        </div>`;
+      }).join("")}</div>`
+    : emptyBox(emptyText);
   const todoHTML = todos.length
     ? `<div class="drawer-list">${todos.map((t) => {
         const overdue = t.endTime && Number(t.endTime) < Date.now();
         return `<div class="drawer-row">
           <span class="pill ${overdue ? "warn" : ""}">${esc(TYPE_NAME[t.eventType] || "任务")}</span>
           <div class="grow"><div class="title">${esc(t.name || "任务")}</div>
-            <div class="meta">截止 ${esc(fmtDateTime(t.endTime))}</div></div>
+            <div class="meta">${t.chapterName ? esc(t.chapterName) + " · " : ""}截止 ${esc(fmtDateTime(t.endTime))}</div></div>
           <span class="pill ${overdue ? "warn" : ""}">${esc(countdown(t.endTime))}</span>
         </div>`;
       }).join("")}</div>`
@@ -677,28 +722,61 @@ function paintOverviewTab(data) {
       ${statBlock("任务点完成率", num(job.jobPer), "%")}
       ${statBlock("任务点排名", num(job.jobRank), "名")}
       ${statBlock("课程作业", `${num(work.finishCount)}<small>/ ${num(work.receivedNum)}</small>`)}
-      ${statBlock("章节测验", `${num(test.receivedNum)}<small>个</small>`)}
+      ${statBlock("作业完成率", num(work.finishPer), "%")}
+      ${statBlock("章节测验", `${num(test.testNum)}<small>/ ${num(test.receivedNum)}</small>`)}
       ${statBlock("测验完成率", num(test.finishPer), "%")}
+      ${test.testAvgScore && test.testAvgScore !== "*" ? statBlock("测验平均分", test.testAvgScore) : ""}
+      ${videoTest.count ? statBlock("视频测验", `${num(videoTest.finishCount)}<small>/ ${num(videoTest.count)}</small>`) : ""}
+      ${aiEval.aiEvaluatePer !== undefined ? statBlock("AI评价", num(aiEval.aiEvaluatePer), "%") : ""}
+      ${selfExam.examCount !== undefined ? statBlock("自测", `${num(selfExam.examCount)}<small>/ ${num(selfExam.quesCount)}</small>`) : ""}
       ${statBlock("签到出勤率", num(sign.signPer), "%")}
       ${statBlock("签到 (出勤/总数)", `${num(sign.attendanceCount)}<small>/ ${num(sign.allCount)}</small>`)}
-      ${statBlock("课程积分", num(point.totalActivityScore))}
+      ${statBlock("课程积分", num(point.ponits, num(point.totalActivityScore)))}
+      ${point.activityParticipationRate !== undefined ? statBlock("活动参与率", num(point.activityParticipationRate), "%") : ""}
       ${statBlock("章节学习次数", sum(weekPv.counts), "次")}
-      ${statBlock("直播时长", num(live.watchTimeMinutes || live.playbackTime), "分钟")}
+      ${stats.live && !stats.live.error ? statBlock("直播观看", num(live.livingTime), "分钟") + statBlock("直播回放", num(live.playbackTime), "分钟") : ""}
+      ${stats.cxclass && !stats.cxclass.error ? statBlock("在线课堂", num(cxclass.liveTime), "分钟") + statBlock("课堂回看", num(cxclass.lookBackTime), "分钟") + statBlock("课堂学习", num(cxclass.watchTimeMinutes), "分钟") : ""}
       ${statBlock("分组任务", `${num(group.taskNum)}<small>/ ${num(group.publishTaskNum)}</small>`)}
+      ${group.taskPer !== undefined ? statBlock("分组完成率", num(group.taskPer), "%") : ""}
+      ${group.taskScore !== undefined ? statBlock("分组得分", num(group.taskScore)) : ""}
       ${statBlock("作业得分", num(work.workScore, "-"))}
       ${statBlock("综合成绩", num(myScore.score, "-"), "分")}
     </div>
-    ${scoreBox.showScore || weightChips || sectionChips ? `
-    <div class="section-title">成绩详情</div>
-    <div class="drawer-list">
-      <div class="drawer-row"><div class="grow">
-        <div class="title">综合成绩 ${num(myScore.score, "-")} 分</div>
-        <div class="meta">考核标准 / 各板块权重</div>
-        <div class="drawer-chips">${weightChips || '<span class="muted">暂无权重数据</span>'}</div>
-        <div class="meta" style="margin-top:8px">各板块得分</div>
-        <div class="drawer-chips">${sectionChips || '<span class="muted">暂无分项得分</span>'}</div>
-      </div></div>
+    ${pvParts ? `<div class="section-title">学习次数</div><div class="drawer-chips">
+      <span class="pill">${esc(pvParts)}</span>
+      ${test.unAllowViewScore ? `<span class="pill">未允许看分 ${num(test.unAllowViewScore)}</span>` : ""}
     </div>` : ""}
+    ${stats.weekTask && !stats.weekTask.error ? `<div class="section-title">本周任务</div>${taskListHTML(weekTasks, "没有本周任务")}` : ""}
+    ${stats.importWeekTask && !stats.importWeekTask.error ? `<div class="section-title">重要任务</div>${taskListHTML(importTasks, "没有重要任务")}` : ""}
+    ${scoreBox.showScore || weightChips || sectionChips || overall ? `
+    <div class="section-title">成绩详情</div>
+    ${overallRows
+      ? `<div class="data-table"><table>
+          <thead><tr><th>板块</th><th>权重</th><th>我的得分</th><th>班级平均</th></tr></thead>
+          <tbody>${overallRows}</tbody></table></div>`
+      : `<div class="drawer-list"><div class="drawer-row"><div class="grow">
+          <div class="title">综合成绩 ${num(myScore.score, "-")} 分</div>
+          <div class="meta">考核标准 / 各板块权重</div>
+          <div class="drawer-chips">${weightChips || '<span class="muted">暂无权重数据</span>'}</div>
+          <div class="meta" style="margin-top:8px">各板块得分</div>
+          <div class="drawer-chips">${sectionChips || '<span class="muted">暂无分项得分</span>'}</div>
+        </div></div></div>`}
+    ${rankText ? `<div class="drawer-chips"><span class="pill">综合成绩排名 ${esc(rankText)}</span></div>` : ""}
+    ${workDetails.length ? `<div class="section-title">作业加权明细</div>
+      <div class="data-table"><table>
+        <thead><tr><th>作业</th><th>得分</th><th>权重</th></tr></thead>
+        <tbody>${workDetails.map((d) => `<tr>
+          <td>${esc(d.title || "")}</td>
+          <td class="num">${esc(d.score || "-")}</td>
+          <td>${esc(d.weightText || "-")}</td>
+        </tr>`).join("")}</tbody></table></div>` : ""}
+    ${weightDetail.length ? `<div class="section-title">考核标准说明</div>
+      <div class="drawer-list">${weightDetail.map((d) => `<div class="drawer-row">
+        <div class="grow"><div class="title">${esc(d.weightName || "")} ${d.weightValue !== undefined ? `${num(d.weightValue)}%` : ""}</div>
+          <div class="meta">${esc(d.weightScoreDesc || "")}</div></div>
+        <span class="pill">${esc(num(d.weightScore, "-"))}</span>
+      </div>`).join("")}</div>` : ""}
+    ` : ""}
     <div class="section-title">课程信息</div>
     <div class="drawer-list">
       <div class="drawer-row"><div class="grow">
@@ -717,7 +795,7 @@ function paintWorks(data) {
   const items = data.items || [];
   $("#drawerBody").innerHTML = items.length
     ? `<div class="data-table"><table>
-      <thead><tr><th>作业名称</th><th>开始</th><th>截止</th><th>总分</th><th>提交</th><th>状态</th></tr></thead>
+      <thead><tr><th>作业名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>提交</th><th>状态</th></tr></thead>
       <tbody>${items.map((w) => {
         const end = w.endTime || fmtDateTime(w.endTimeLong);
         return `<tr>
@@ -725,6 +803,8 @@ function paintWorks(data) {
         <td class="muted">${esc(w.startTime || "—")}</td>
         <td>${esc(end || "—")}</td>
         <td class="num">${esc(num(w.totalScore, "-"))}</td>
+        <td class="num">${esc(num(w.questionNum, "-"))}</td>
+        <td class="muted">${esc(w.markPerson || "—")}</td>
         <td class="muted">${esc(w.submitTime || "—")}</td>
         <td><span class="pill ${/已|完成/.test(w.statusStr || "") ? "good" : ""}">${esc(w.statusStr || "—")}</span></td>
       </tr>`; }).join("")}</tbody></table></div>`
@@ -735,7 +815,7 @@ function paintExams(data) {
   const items = data.items || [];
   $("#drawerBody").innerHTML = items.length
     ? `<div class="data-table"><table>
-      <thead><tr><th>考试名称</th><th>开始</th><th>截止</th><th>总分</th><th>成绩</th><th>状态</th></tr></thead>
+      <thead><tr><th>考试名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>成绩</th><th>状态</th></tr></thead>
       <tbody>${items.map((x) => {
         const end = x.endTime || fmtDateTime(x.endTimeLong);
         return `<tr>
@@ -743,6 +823,8 @@ function paintExams(data) {
         <td class="muted">${esc(x.startTime || "—")}</td>
         <td>${esc(end || "—")}</td>
         <td class="num">${esc(num(x.totalScore, "-"))}</td>
+        <td class="num">${esc(num(x.questionNum, "-"))}</td>
+        <td class="muted">${esc(x.markPerson || "—")}</td>
         <td class="num">${esc(num(x.score, "-"))}</td>
         <td><span class="pill">${esc(x.statusStr || "—")}</span></td>
       </tr>`; }).join("")}</tbody></table></div>`
@@ -758,11 +840,15 @@ function paintChapterExams(data) {
     </div>` +
     (items.length
       ? `<div class="data-table"><table>
-        <thead><tr><th>测验</th><th>所属章节</th><th>我的得分</th><th>状态</th></tr></thead>
+        <thead><tr><th>测验</th><th>所属章节</th><th>总分</th><th>题数</th><th>我的得分</th><th>重做最高</th><th>批阅人</th><th>状态</th></tr></thead>
         <tbody>${items.map((x) => `<tr>
           <td>${esc(x.title || "")}</td>
           <td class="muted">${esc(x.chapterName || "—")}</td>
+          <td class="num">${esc(num(x.fullScore, "-"))}</td>
+          <td class="num">${esc(num(x.questionNum, "-"))}</td>
           <td class="num">${esc(num(x.score, "-"))}</td>
+          <td class="num">${esc(num(x.redoHighestScore, "-"))}</td>
+          <td class="muted">${esc(x.reviewUserName || "—")}</td>
           <td><span class="pill ${/已|完成/.test(x.statusStr || "") ? "good" : ""}">${esc(x.scoreStr || x.statusStr || "—")}</span></td>
         </tr>`).join("")}</tbody></table></div>`
       : emptyBox("暂无章节测验"));
@@ -772,14 +858,19 @@ function paintSigns(data) {
   const s = data.summary || {};
   const acts = data.activities || [];
   const chips = [
-    ["出勤", s.attendanceCount], ["缺勤", s.absenceCount], ["迟到", s.lateCount],
-    ["早退", s.earlyCount], ["病假", s.sickCount], ["事假", s.personnalCount], ["公假", s.publicCount],
+    ["出勤", s.attendanceCount], ["有效出勤", s.effectiveAttendance],
+    ["缺勤", s.absenceCount], ["真实缺勤", s.realAbsenceCount],
+    ["逾期", s.overdueCount], ["迟到", s.lateCount], ["早退", s.earlyCount],
+    ["病假", s.sickCount], ["事假", s.personnalCount], ["公假", s.publicCount],
   ].filter(([, v]) => v !== undefined);
   $("#drawerBody").innerHTML = `
     <div class="stat-grid">
       ${statBlock("签到出勤率", num(s.signPer), "%")}
       ${statBlock("出勤 / 总数", `${num(s.attendanceCount)}<small>/ ${num(s.allCount)}</small>`)}
+      ${statBlock("有效出勤", num(s.effectiveAttendance))}
       ${statBlock("缺勤", num(s.absenceCount))}
+      ${statBlock("真实缺勤", num(s.realAbsenceCount))}
+      ${statBlock("逾期", num(s.overdueCount))}
     </div>
     <div class="drawer-chips">${chips.map(([k, v]) => `<span class="pill">${esc(k)} ${num(v)}</span>`).join("")}</div>
     <div class="section-title">签到记录</div>` +
@@ -799,13 +890,26 @@ function paintSigns(data) {
 function paintActivities(data) {
   const items = data.items || [];
   $("#drawerBody").innerHTML = items.length
-    ? `<div class="drawer-list">${items.map((a) => `<div class="drawer-row">
+    ? `<div class="drawer-list">${items.map((a) => {
+        const extra = [];
+        if (a.releaseNum !== undefined && a.releaseNum !== null) extra.push(`发布 ${num(a.releaseNum)}`);
+        if (a.attendNum !== undefined && a.attendNum !== null) extra.push(`参与 ${num(a.attendNum)}`);
+        if (a.planCount !== undefined && a.planCount !== null) extra.push(`计划 ${num(a.planFinishCount)}/${num(a.planCount)}`);
+        if (a.taskStudyProgress !== undefined && a.taskStudyProgress !== null) extra.push(`进度 ${num(a.taskStudyProgress)}%`);
+        if (a.userTaskQualifyStatus) extra.push(String(a.userTaskQualifyStatus));
+        const meta = [
+          a.typeName || "",
+          `${fmtDateTime(a.startTime)}${a.endTime ? ` ~ ${fmtDateTime(a.endTime)}` : ""}`,
+          extra.join(" · "),
+        ].filter(Boolean).join(" · ");
+        return `<div class="drawer-row">
         ${a.logo ? `<img class="row-icon" src="${esc(img(a.logo))}" alt="" onerror="this.remove()">` : ""}
         <div class="grow"><div class="title">${esc(a.name || "活动")}</div>
-          <div class="meta">${esc(a.typeName || "")} · ${esc(fmtDateTime(a.startTime))}${a.endTime ? ` ~ ${esc(fmtDateTime(a.endTime))}` : ""}</div></div>
+          <div class="meta">${esc(meta)}</div></div>
         <span class="pill ${a.status === 2 ? "" : "good"}">${esc(a.statusStr || "")}</span>
         ${Number(a.userStatus) === 1 ? '<span class="pill good">已参与</span>' : ""}
-      </div>`).join("")}</div>`
+      </div>`;
+      }).join("")}</div>`
     : emptyBox("暂无互动活动");
 }
 
@@ -841,12 +945,18 @@ function renderDetail(summary) {
   const workBox = workTotal
     ? `<div class="box"><b>${workFinished}/${workTotal}</b><span>章节测验（手动完成）</span></div>`
     : "";
+  const otherTotal = Number(summary.otherTotal) || 0;
+  const otherFinished = Number(summary.otherFinished) || 0;
+  const otherBox = otherTotal
+    ? `<div class="box"><b>${otherFinished}/${otherTotal}</b><span>本页音频 / 图书任务点</span></div>`
+    : "";
   $("#detailSummary").innerHTML = `
     <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档任务点</span></div>
     <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
     ${mediaBoxes}
     ${workBox}
+    ${otherBox}
     <div class="box"><b>${state.chapters.length}</b><span>本页含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
   renderTaskPager();
@@ -871,9 +981,11 @@ function renderDetail(summary) {
       const badge = v.finished
         ? '<span class="badge done">已完成</span>'
         : '<span class="badge pending">未完成</span>';
-      const meta = isDoc
+      const complete = v.completeTime && v.completeTime !== "-"
+        ? ` · 完成于 ${v.completeTime}` : "";
+      const meta = (isDoc
         ? (v.finished ? "文档任务点已完成" : "文档任务点待完成")
-        : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看");
+        : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看")) + complete;
       const action = v.finished
         ? `<button class="tiny ghost" disabled>已完成</button>`
         : ended
@@ -913,13 +1025,44 @@ function renderDetail(summary) {
         <div class="actions">${badge} <button class="tiny primary" data-work="${esc(w.jobId)}" data-chapter="${ch.id}" data-work-id="${esc(w.workRelationId || "")}">${label}</button></div>
       </div>`;
     }).join("");
+    const others = (ch.others || []).map((v) => {
+      const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
+      const isBook = v.type === "图书";
+      const badge = v.finished
+        ? '<span class="badge done">已完成</span>'
+        : '<span class="badge pending">未完成</span>';
+      const meta = [
+        v.intro || "",
+        isBook ? (v.finished ? "阅读任务点已完成" : "阅读任务点待完成")
+               : (v.watchTimeText ? `已观看 ${v.watchTimeText}` : "未观看"),
+        v.completeTime && v.completeTime !== "-" ? `完成于 ${v.completeTime}` : "",
+      ].filter(Boolean).join(" · ");
+      return `<div class="video">
+        <div class="vname">
+          <div class="t" title="${esc(v.name)}"><span class="pill">${esc(v.type || "其他")}</span> ${esc(v.name)}</div>
+          <div class="m">${esc(meta)}</div>
+        </div>
+        <div class="barline">
+          <div class="bar ${v.finished ? "good" : ""}"><i style="width:${prog}%"></i></div>
+          <span>覆盖 ${prog.toFixed(1)}%</span>
+        </div>
+        <div class="actions">${badge} ${
+          v.finished
+            ? '<button class="tiny ghost" disabled>已完成</button>'
+            : (v.type === "音频" && !ended
+              ? `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`
+              : '<button class="tiny ghost" disabled>暂不支持自动刷</button>')
+        }</div>
+      </div>`;
+    }).join("");
     const allDone = ch.finished >= ch.total || !ch.total;
     const workSub = ch.workTotal ? ` · 测验 ${ch.workFinished}/${ch.workTotal}` : "";
+    const otherSub = ch.otherTotal ? ` · 音频/图书 ${ch.otherFinished}/${ch.otherTotal}` : "";
     return `<div class="chapter">
       <div class="chapter-head">
         <div>
           <div class="title">${esc(ch.combineName || ch.name)}</div>
-          <div class="sub">${ch.finished}/${ch.total} 个刷课任务点已完成${workSub}</div>
+          <div class="sub">${ch.finished}/${ch.total} 个刷课任务点已完成${workSub}${otherSub}</div>
         </div>
         <div class="row">
           <button class="tiny ghost" data-watch-chapter="${ch.id}" ${allDone || ended ? "disabled" : ""}>刷本章</button>
@@ -927,6 +1070,7 @@ function renderDetail(summary) {
       </div>
       ${videos}
       ${works}
+      ${others}
     </div>`;
   }).join("");
 

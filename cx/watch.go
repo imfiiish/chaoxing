@@ -208,7 +208,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 			if typ == "" {
 				typ = "视频"
 			}
-			if typ != "视频" && typ != "文档" {
+			if typ != "视频" && typ != "文档" && typ != "音频" {
 				continue
 			}
 			if len(wanted) > 0 && !wanted[t.JobID] {
@@ -419,9 +419,14 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		return true, nil
 	}
 
-	st, err := c.VideoStatus(att.ObjectID)
+	var st *VideoStatus
+	if v.Type == "音频" {
+		st, err = c.AudioStatus(att.ObjectID)
+	} else {
+		st, err = c.VideoStatus(att.ObjectID)
+	}
 	if err != nil {
-		return false, fmt.Errorf("读取视频信息失败: %w", err)
+		return false, fmt.Errorf("读取音视频信息失败: %w", err)
 	}
 	duration := st.Duration
 	if duration <= 0 {
@@ -485,6 +490,10 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		DToken:              st.DToken,
 		Duration:            duration,
 		RT:                  att.RT,
+		DType:               "Video",
+	}
+	if v.Type == "音频" {
+		base.DType = "Audio"
 	}
 
 	// Some videos accept a single "drag to the end" event as completed.
