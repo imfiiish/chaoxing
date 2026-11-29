@@ -83,6 +83,13 @@ const statBlock = (label, value, suffix = "") =>
   `<div class="stat"><div class="label">${esc(label)}</div>
    <div class="value">${value}${suffix ? `<small>${esc(suffix)}</small>` : ""}</div></div>`;
 const TYPE_NAME = { work: "作业", exam: "考试", test: "测验" };
+const WEIGHT_NAME = {
+  video: "音视频", audio: "音频", ceyan: "章节测验", work: "作业", test: "考试",
+  pbl: "PBL", attend: "签到", active: "课堂活动", bbs: "讨论",
+  visitTime: "访问次数", readTime: "阅读时长", liveTime: "直播",
+  cxClass: "在线课堂", offline: "线下成绩", videoTest: "视频测验",
+  aiEvaluate: "AI评价", topic: "专题", bonus: "加分", taskEngine: "任务引擎",
+};
 
 function fmtDateTime(ms) {
   if (!ms) return "—";
@@ -636,6 +643,17 @@ function paintOverviewTab(data) {
   const weekPv = (stats.weekPv && stats.weekPv.data) || {};
   const live = stats.live || {};
   const group = (stats.groupTask && stats.groupTask.data) || {};
+  const scoreBox = (stats.score && stats.score.data) || {};
+  const myScore = scoreBox.score || {};
+  const weight = scoreBox.weight || {};
+  const weightList = Array.isArray(scoreBox.weightList) ? scoreBox.weightList : [];
+  const weightChips = Object.entries(weight)
+    .filter(([k, v]) => WEIGHT_NAME[k] && Number(v) > 0)
+    .map(([k, v]) => `<span class="pill">${esc(WEIGHT_NAME[k])} ${num(v)}%</span>`)
+    .join("");
+  const sectionChips = weightList
+    .map((x) => `<span class="pill">${esc(x.name)} ${num(x.value)}</span>`)
+    .join("");
   const coursesState = course.state === 0 || course.state === undefined;
   const todos = [
     ...((stats.behindTask && stats.behindTask.data) || []),
@@ -668,7 +686,19 @@ function paintOverviewTab(data) {
       ${statBlock("直播时长", num(live.watchTimeMinutes || live.playbackTime), "分钟")}
       ${statBlock("分组任务", `${num(group.taskNum)}<small>/ ${num(group.publishTaskNum)}</small>`)}
       ${statBlock("作业得分", num(work.workScore, "-"))}
+      ${statBlock("综合成绩", num(myScore.score, "-"), "分")}
     </div>
+    ${scoreBox.showScore || weightChips || sectionChips ? `
+    <div class="section-title">成绩详情</div>
+    <div class="drawer-list">
+      <div class="drawer-row"><div class="grow">
+        <div class="title">综合成绩 ${num(myScore.score, "-")} 分</div>
+        <div class="meta">考核标准 / 各板块权重</div>
+        <div class="drawer-chips">${weightChips || '<span class="muted">暂无权重数据</span>'}</div>
+        <div class="meta" style="margin-top:8px">各板块得分</div>
+        <div class="drawer-chips">${sectionChips || '<span class="muted">暂无分项得分</span>'}</div>
+      </div></div>
+    </div>` : ""}
     <div class="section-title">课程信息</div>
     <div class="drawer-list">
       <div class="drawer-row"><div class="grow">
@@ -789,6 +819,16 @@ function renderDetail(summary) {
   const total = summary.total || 0;
   const pct = total ? Math.round((finished / total) * 100) : 0;
   const cs = state.courseSummary || {};
+  const videoWatched = Number(cs.videoWatchedMinutes) || 0;
+  const videoTotal = Number(cs.videoTotalMinutes) || 0;
+  const videoOver = Number(cs.videoOverPercent) || 0;
+  const readWatched = Number(cs.readWatchedMinutes) || 0;
+  const readRequired = Number(cs.readRequiredMinutes) || 0;
+  const readOver = Number(cs.readOverPercent) || 0;
+  const mediaBoxes = (videoTotal || readRequired)
+    ? `<div class="box"><b>${videoWatched}/${videoTotal}</b><span>音视频累计观看（分钟）· 超过全班 ${videoOver}%</span></div>
+       <div class="box"><b>${readWatched}/${readRequired}</b><span>阅读累计（分钟）· 超过全班 ${readOver}%</span></div>`
+    : "";
   const totalTasks = Number(cs.totalTasks) || 0;
   const doneTasks = Number(cs.completedTasks) || 0;
   const resources = Number(cs.totalResources) || 0;
@@ -805,6 +845,7 @@ function renderDetail(summary) {
     <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档任务点</span></div>
     <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
+    ${mediaBoxes}
     ${workBox}
     <div class="box"><b>${state.chapters.length}</b><span>本页含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;

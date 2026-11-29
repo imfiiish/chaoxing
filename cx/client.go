@@ -694,6 +694,14 @@ type CourseSummary struct {
 	TotalTasks     int    `json:"totalTasks"`
 	CompletedTasks int    `json:"completedTasks"`
 	Enc            string `json:"-"`
+
+	// "在线学习预览" on task/s/index: both are minutes, not scores.
+	VideoWatchedMinutes float64 `json:"videoWatchedMinutes"` // 累计观看
+	VideoTotalMinutes   float64 `json:"videoTotalMinutes"`   // 总时长（视频+音频）
+	VideoOverPercent    float64 `json:"videoOverPercent"`    // 超过全班
+	ReadWatchedMinutes  float64 `json:"readWatchedMinutes"`  // 累计阅读
+	ReadRequiredMinutes float64 `json:"readRequiredMinutes"` // 要求时长
+	ReadOverPercent     float64 `json:"readOverPercent"`     // 超过全班
 }
 
 func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error) {
@@ -832,18 +840,24 @@ type ChapterTasks struct {
 }
 
 var (
-	taskSummaryRe = regexp.MustCompile(`(?s)共\s*(\d+)\s*个学习资源.*?<span>\s*(\d+)\s*</span>\s*个任务点.*?<span>\s*(\d+)\s*</span>\s*个已完成`)
-	taskEncRe     = regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`)
-	statPEncRe    = regexp.MustCompile(`id="pEnc"[^>]*value="([^"]*)"`)
-	statJobEncRe  = regexp.MustCompile(`var jobEnc = '([^']*)'`)
-	statOpenCRe   = regexp.MustCompile(`var openc = '([^']*)'`)
-	statBoolRe    = regexp.MustCompile(`(?m)^\s*(?:var\s+)?(showScore|showSelfExam|showCxClass|haveLivePlaybackTime)\s*=\s*(true|false)`)
-	statMixTypeRe = regexp.MustCompile(`mixtureType\s*=\s*'([^']*)'`)
-	statDigitalRe = regexp.MustCompile(`isDigitalTextbook\s*=\s*'?([^'"\s;]+)`)
-	statVRe       = regexp.MustCompile(`var v\s*=\s*(\d+)`)
-	statExamRe    = regexp.MustCompile(`exam(Finish|Publish)Num\s*=\s*(\d+)`)
-	cardCountRe   = regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`)
-	attRTRe       = regexp.MustCompile(`-rt_([1d])`)
+	taskSummaryRe      = regexp.MustCompile(`(?s)共\s*(\d+)\s*个学习资源.*?<span>\s*(\d+)\s*</span>\s*个任务点.*?<span>\s*(\d+)\s*</span>\s*个已完成`)
+	taskEncRe          = regexp.MustCompile(`id="enc"[^>]*value="([^"]*)"`)
+	taskVideoWatchedRe = regexp.MustCompile(`(?s)icon-video.*?累计观看.*?<span>\s*([0-9.]+)\s*</span>\s*分钟`)
+	taskVideoTotalRe   = regexp.MustCompile(`总时长\s*([0-9.]+)\s*分钟`)
+	taskVideoOverRe    = regexp.MustCompile(`累计观看视频[^<]*?超过全班\s*([0-9.]+)%`)
+	taskReadWatchedRe  = regexp.MustCompile(`(?s)icon-read.*?累计阅读.*?<span>\s*([0-9.]+)\s*</span>\s*分钟`)
+	taskReadRequiredRe = regexp.MustCompile(`要求时长\s*([0-9.]+)\s*分钟`)
+	taskReadOverRe     = regexp.MustCompile(`累计阅读[^<]*?超过全班\s*([0-9.]+)%`)
+	statPEncRe         = regexp.MustCompile(`id="pEnc"[^>]*value="([^"]*)"`)
+	statJobEncRe       = regexp.MustCompile(`var jobEnc = '([^']*)'`)
+	statOpenCRe        = regexp.MustCompile(`var openc = '([^']*)'`)
+	statBoolRe         = regexp.MustCompile(`(?m)^\s*(?:var\s+)?(showScore|showSelfExam|showCxClass|haveLivePlaybackTime)\s*=\s*(true|false)`)
+	statMixTypeRe      = regexp.MustCompile(`mixtureType\s*=\s*'([^']*)'`)
+	statDigitalRe      = regexp.MustCompile(`isDigitalTextbook\s*=\s*'?([^'"\s;]+)`)
+	statVRe            = regexp.MustCompile(`var v\s*=\s*(\d+)`)
+	statExamRe         = regexp.MustCompile(`exam(Finish|Publish)Num\s*=\s*(\d+)`)
+	cardCountRe        = regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`)
+	attRTRe            = regexp.MustCompile(`-rt_([1d])`)
 )
 
 // CourseSummary reads the task/resource totals and the course `enc` from the
@@ -889,6 +903,17 @@ func (c *Client) taskSummary(courseID, clazzID, cpi int64, ctx *StatContext) (*C
 		out.TotalTasks, _ = strconv.Atoi(m[2])
 		out.CompletedTasks, _ = strconv.Atoi(m[3])
 	}
+	setFloat := func(re *regexp.Regexp, dst *float64) {
+		if m := re.FindStringSubmatch(html); len(m) > 1 {
+			*dst, _ = strconv.ParseFloat(m[1], 64)
+		}
+	}
+	setFloat(taskVideoWatchedRe, &out.VideoWatchedMinutes)
+	setFloat(taskVideoTotalRe, &out.VideoTotalMinutes)
+	setFloat(taskVideoOverRe, &out.VideoOverPercent)
+	setFloat(taskReadWatchedRe, &out.ReadWatchedMinutes)
+	setFloat(taskReadRequiredRe, &out.ReadRequiredMinutes)
+	setFloat(taskReadOverRe, &out.ReadOverPercent)
 	return out, nil
 }
 
