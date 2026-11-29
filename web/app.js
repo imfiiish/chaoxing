@@ -539,13 +539,14 @@ function renderWork(page) {
   }
   $("#workBody").innerHTML = questions.map((q, idx) => {
     const font = q.obfuscated ? "cxsecret" : "";
-    const isChoice = (q.type === 0 || q.type === 1) && (q.options || []).length > 0;
+    const isChoice = (q.type === 0 || q.type === 1 || q.type === 3) && (q.options || []).length > 0;
     let opts = "";
     if (isChoice) {
       opts = (q.options || []).map((o) => {
         const checked = q.answer && String(q.answer).includes(o.value) ? " checked" : "";
+        const label = q.type === 3 ? "" : `<b>${esc(o.label || o.value)}.</b> `;
         return `<label class="work-opt"><input type="${q.type === 1 ? "checkbox" : "radio"}" name="q${esc(q.id)}" value="${esc(o.value)}"${checked}${readOnly ? " disabled" : ""}>` +
-          `<span><b>${esc(o.value)}.</b> <span class="${font}">${esc(o.text)}</span></span></label>`;
+          `<span>${label}<span class="${font}">${esc(o.text)}</span></span></label>`;
       }).join("");
     } else {
       opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || "")}" placeholder="请输入答案"${readOnly ? " disabled" : ""}>`;
@@ -553,7 +554,7 @@ function renderWork(page) {
     const prev = q.answer
       ? `<div class="work-prev">上次答案：${esc(q.answer)}${q.correct === true ? " ✓" : q.correct === false ? " ✗" : ""}${q.score ? ` · ${q.score} 分` : ""}</div>`
       : "";
-    const label = q.typeName || (q.type === 1 ? "多选题" : q.type === 0 ? "单选题" : "题目");
+    const label = q.typeName || (q.type === 1 ? "多选题" : q.type === 0 ? "单选题" : q.type === 3 ? "判断题" : "题目");
     return `<div class="work-q" data-qid="${esc(q.id)}" data-type="${Number(q.type) || 0}">
       <div class="work-q-head"><span class="pill">${esc(label)}</span><span class="${font}">${idx + 1}. ${esc(q.title)}</span></div>
       <div class="work-opts">${opts}</div>
@@ -579,7 +580,7 @@ function collectWorkAnswers() {
   document.querySelectorAll("#workBody .work-q").forEach((box) => {
     const qid = box.dataset.qid;
     const type = Number(box.dataset.type) || 0;
-    if (type === 0 || type === 1) {
+    if (type === 0 || type === 1 || type === 3) {
       answers[qid] = [...box.querySelectorAll("input:checked")].map((el) => el.value).join("");
     } else {
       answers[qid] = (box.querySelector("input.work-text")?.value || "").trim();

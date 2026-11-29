@@ -180,7 +180,10 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 - 提交前调用 `work/validate`（`status=3` 才可提交），再 POST
   `addStudentWorkNewWeb`，表单里带 `answer{题目id}`、`answertype{题目id}`、
   `answerwqbid`（所有题目 id 逗号分隔）。
-- 单选/多选会去掉空格并转大写，多选自动排序；判断、填空、简答等题型退化为文本框。
+- 单选/多选会去掉空格并转大写，多选自动排序；判断题按“对/错”单选提交；
+  填空、简答等题型退化为文本框。
+- 随机选项的显示字母和提交值不同：页面用 `data` 作为提交值，界面显示的是
+  `label`（A/B/C/D），提交时始终使用 `data`。
 - **不猜答案。** 需要验证码（`validate status=2`）时会明确报错。
 - 题目中的图片/公式目前只保留文字，可能显示不完整。
 

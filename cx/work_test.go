@@ -121,6 +121,9 @@ func TestParseWorkPage(t *testing.T) {
 	if page.FontURL != "data:font/ttf;base64,AAAA" {
 		t.Fatalf("font = %q", page.FontURL)
 	}
+	if !page.NeedsFont {
+		t.Fatal("form-only page should require the secret font")
+	}
 }
 
 func TestMergeWorkReview(t *testing.T) {
@@ -258,5 +261,38 @@ func TestWorkHiddenValueByID(t *testing.T) {
 	}
 	if got := workHiddenValueByID(s, "missing"); got != "" {
 		t.Fatalf("missing value = %q", got)
+	}
+}
+
+func TestWorkFormOptionsJudge(t *testing.T) {
+	block := `<li qid="1" qtype="3"><span class="num_option" data="true">A</span><a class="fl after">对</a></li>
+<li qid="1" qtype="3"><span class="num_option" data="false">B</span><a class="fl after">错</a></li>`
+	opts := workFormOptions(block)
+	if len(opts) != 2 {
+		t.Fatalf("options = %v", opts)
+	}
+	if opts[0].Value != "true" || opts[0].Label != "A" || opts[0].Text != "对" {
+		t.Fatalf("true option = %#v", opts[0])
+	}
+	if opts[1].Value != "false" || opts[1].Label != "B" || opts[1].Text != "错" {
+		t.Fatalf("false option = %#v", opts[1])
+	}
+}
+
+func TestMergeKeepsOptionValues(t *testing.T) {
+	page := &WorkPage{Questions: []WorkQuestion{{
+		ID: "111",
+		Options: []WorkOption{
+			{Value: "C", Label: "A", Text: "old A"},
+			{Value: "D", Label: "B", Text: "old B"},
+		},
+	}}}
+	mergeWorkReview(page, []byte(testWorkReview))
+	opts := page.Questions[0].Options
+	if opts[0].Value != "C" || opts[1].Value != "D" {
+		t.Fatalf("submit values changed: %#v", opts)
+	}
+	if opts[0].Text != "plain A" || opts[1].Text != "plain B" {
+		t.Fatalf("review text not merged: %#v", opts)
 	}
 }

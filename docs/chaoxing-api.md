@@ -242,10 +242,21 @@ The response form contains the real submission target and hidden fields:
 - `answerwqbid`: set at submit time to all question ids, comma-separated with a
   trailing comma.
 
-Question markup uses `.TiMu` / `.Zy_TItle` / `.Zy_ulTop`, with option letters in
-`data="A"`. The main page applies the `font-cxsecret` subset font to obfuscate
-text. `selectWorkQuestionYiPiYue` renders the same questions as plain text and
-is also the review page (previous answer, `marking_dui` / `marking_cuo`, score).
+Question markup uses `.TiMu` / `.Zy_TItle` / `.Zy_ulTop`. Each option has a
+`data` attribute and a visible label:
+
+```html
+<span class="num_option" data="C">A</span>
+<a class="fl after">文化</a>
+```
+
+- `data` is the **submitted value**. For randomized choices it is the original
+  letter (e.g. visible A = submit C); for judge questions it is `true` / `false`.
+- The span text is only the visible label (A/B/C/D) and must not be submitted.
+- The main page applies the `font-cxsecret` subset font to obfuscate text; keep
+  the embedded `@font-face` and apply it when the review page is unavailable.
+  `selectWorkQuestionYiPiYue` renders the same questions as plain text and is
+  also the review page (previous answer, `marking_dui` / `marking_cuo`, score).
 
 Submission form (in addition to the hidden fields above):
 

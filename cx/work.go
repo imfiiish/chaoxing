@@ -15,7 +15,8 @@ import (
 
 // WorkOption is one choice in a chapter quiz/assignment.
 type WorkOption struct {
-	Value string `json:"value"`
+	Value string `json:"value"`           // value submitted to the server (letter or true/false)
+	Label string `json:"label,omitempty"` // visible option label (A/B/C/D)
 	Text  string `json:"text"`
 }
 
@@ -77,7 +78,7 @@ var (
 	workNextQRe       = regexp.MustCompile(`id="question\d+"`)
 	workOptionLiRe    = regexp.MustCompile(`(?is)<li\b[^>]*qid="\d+"[^>]*>.*?</li>`)
 	workReviewLiRe    = regexp.MustCompile(`(?is)<li\b[^>]*>.*?</li>`)
-	workOptionDataRe  = regexp.MustCompile(`<span[^>]*data="([A-Z])"[^>]*>`)
+	workOptionSpanRe  = regexp.MustCompile(`(?is)<span[^>]*data="([^"]*)"[^>]*>(.*?)</span>`)
 	workOptionTextRe  = regexp.MustCompile(`(?is)<a\b[^>]*class="[^"]*\bafter\b[^"]*"[^>]*>(.*?)</a>`)
 	workReviewKeyRe   = regexp.MustCompile(`<i[^>]*>\s*([A-Z])[、.．]?\s*</i>`)
 	workReviewTextRe  = regexp.MustCompile(`(?is)<a\b[^>]*>(.*?)</a>`)
@@ -193,6 +194,7 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 	if page.SubmitURL == "" {
 		page.ReadOnly = true
 	}
+	recomputeWorkFont(page)
 	if !page.NeedsFont {
 		page.FontURL = ""
 	}
@@ -239,10 +241,21 @@ func parseWorkPage(body []byte) *WorkPage {
 		page.FullScore, _ = strconv.ParseFloat(m[1], 64)
 	}
 	page.Questions = parseWorkQuestions(s, fields)
+	recomputeWorkFont(page)
 	if page.Title == "" {
 		page.Title = "章节测验"
 	}
 	return page
+}
+
+func recomputeWorkFont(page *WorkPage) {
+	page.NeedsFont = false
+	for _, q := range page.Questions {
+		if q.Obfuscated {
+			page.NeedsFont = true
+			return
+		}
+	}
 }
 
 func parseWorkForm(s string) (map[string]string, string) {
@@ -333,15 +346,19 @@ func workQuestionTitle(block string) (string, string) {
 func workFormOptions(block string) []WorkOption {
 	var out []WorkOption
 	for _, li := range workOptionLiRe.FindAllString(block, -1) {
-		vm := workOptionDataRe.FindStringSubmatch(li)
-		if len(vm) < 2 {
+		sm := workOptionSpanRe.FindStringSubmatch(li)
+		if len(sm) < 3 {
 			continue
 		}
 		text := ""
 		if tm := workOptionTextRe.FindStringSubmatch(li); len(tm) > 1 {
 			text = stripWorkText(tm[1])
 		}
-		out = append(out, WorkOption{Value: vm[1], Text: text})
+		out = append(out, WorkOption{
+			Value: sm[1],
+			Label: stripWorkText(sm[2]),
+			Text:  text,
+		})
 	}
 	return out
 }
@@ -374,7 +391,16 @@ func mergeWorkReview(page *WorkPage, body []byte) {
 			q.Obfuscated = false
 		}
 		if len(r.Options) > 0 {
-			q.Options = r.Options
+			if len(q.Options) == 0 {
+				q.Options = r.Options
+			} else {
+				// Keep the form's data values (true/false or randomized letters);
+				// only take the readable text/label from the review page.
+				for j := 0; j < len(q.Options) && j < len(r.Options); j++ {
+					q.Options[j].Text = r.Options[j].Text
+					q.Options[j].Label = r.Options[j].Label
+				}
+			}
 			q.Obfuscated = false
 		}
 		if q.Type < 0 && r.Type >= 0 {
@@ -483,7 +509,7 @@ func workReviewOptions(block string) []WorkOption {
 		if tm := workReviewTextRe.FindStringSubmatch(li); len(tm) > 1 {
 			text = stripWorkText(tm[1])
 		}
-		out = append(out, WorkOption{Value: vm[1], Text: text})
+		out = append(out, WorkOption{Value: vm[1], Label: vm[1], Text: text})
 	}
 	return out
 }
