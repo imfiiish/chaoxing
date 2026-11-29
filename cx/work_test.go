@@ -67,6 +67,7 @@ const testWorkReview = `<html><body>
       <div class="fr newAnswerScore"><span class="scoreNum">50.0</span>分</div></div>
   </div>
   <!--新的答案结束-->
+  <a href="javascript:;" onclick="initAssistantCeyan('question111', '0', '单选题', 'tok')">AI</a>
 </div>
 <div class="TiMu newTiMu singleQuesId" id="question222">
   <div class="Zy_TItle clearfix"><i class="fl">2</i>
@@ -83,6 +84,7 @@ const testWorkReview = `<html><body>
       <div class="fr newAnswerScore"><span class="scoreNum">0.0</span>分</div></div>
   </div>
   <!--新的答案结束-->
+  <a href="javascript:;" onclick="initAssistantCeyan('question222', '1', '多选题', 'tok')">AI</a>
 </div>
 </body></html>`
 
@@ -218,5 +220,43 @@ func TestWorkScoreAcceptsStrings(t *testing.T) {
 	}
 	if p.WorkScore == nil || p.WorkScore.Score != 5 {
 		t.Fatalf("numeric workScore = %#v", p.WorkScore)
+	}
+}
+
+func TestMergeReviewOnlyPage(t *testing.T) {
+	page := &WorkPage{}
+	mergeWorkReview(page, []byte(testWorkReview))
+	if len(page.Questions) != 2 {
+		t.Fatalf("review-only questions = %d", len(page.Questions))
+	}
+	if page.Questions[0].Type != 0 || page.Questions[1].Type != 1 {
+		t.Fatalf("review types = %d/%d", page.Questions[0].Type, page.Questions[1].Type)
+	}
+	if page.Questions[0].Title != "plain one" || len(page.Questions[0].Options) != 2 {
+		t.Fatalf("review q1 = %#v", page.Questions[0])
+	}
+	if page.Questions[0].Answer != "A" || page.Questions[0].Correct == nil || !*page.Questions[0].Correct {
+		t.Fatalf("review q1 answer = %#v", page.Questions[0])
+	}
+}
+
+func TestWorkPageNotice(t *testing.T) {
+	deleted := `<html><head><title>提交失败</title></head><body><span>此作业已被老师删除！</span></body></html>`
+	if got := workPageNotice(deleted); got != "此作业已被老师删除" {
+		t.Fatalf("notice = %q", got)
+	}
+	other := `<html><head><title>提示</title></head><body>没有题目</body></html>`
+	if got := workPageNotice(other); got != "提示" {
+		t.Fatalf("fallback title = %q", got)
+	}
+}
+
+func TestWorkHiddenValueByID(t *testing.T) {
+	s := `<input type="hidden" id="workAnswerId" value="56067861" />`
+	if got := workHiddenValueByID(s, "workAnswerId"); got != "56067861" {
+		t.Fatalf("value = %q", got)
+	}
+	if got := workHiddenValueByID(s, "missing"); got != "" {
+		t.Fatalf("missing value = %q", got)
 	}
 }

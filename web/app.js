@@ -504,6 +504,7 @@ async function openWork(chapterId, w) {
     const page = await api(acctPath(state.accountId,
       `/courses/${c.courseId}/${c.clazzId}/works/${encodeURIComponent(w.jobId)}?${params}`));
     if (!state.work || state.work.task.jobId !== w.jobId) return;
+    state.work.page = page;
     renderWork(page);
   } catch (e) {
     $("#workMeta").textContent = "";
@@ -530,6 +531,7 @@ function renderWork(page) {
   }
 
   const questions = page.questions || [];
+  const readOnly = !!page.readOnly;
   if (!questions.length) {
     $("#workBody").innerHTML = `<div class="msg bad">没有解析到题目，可能是页面结构变化或该测验已被删除。</div>`;
     $("#workSubmit").disabled = true;
@@ -542,11 +544,11 @@ function renderWork(page) {
     if (isChoice) {
       opts = (q.options || []).map((o) => {
         const checked = q.answer && String(q.answer).includes(o.value) ? " checked" : "";
-        return `<label class="work-opt"><input type="${q.type === 1 ? "checkbox" : "radio"}" name="q${esc(q.id)}" value="${esc(o.value)}"${checked}>` +
+        return `<label class="work-opt"><input type="${q.type === 1 ? "checkbox" : "radio"}" name="q${esc(q.id)}" value="${esc(o.value)}"${checked}${readOnly ? " disabled" : ""}>` +
           `<span><b>${esc(o.value)}.</b> <span class="${font}">${esc(o.text)}</span></span></label>`;
       }).join("");
     } else {
-      opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || "")}" placeholder="请输入答案">`;
+      opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || "")}" placeholder="请输入答案"${readOnly ? " disabled" : ""}>`;
     }
     const prev = q.answer
       ? `<div class="work-prev">上次答案：${esc(q.answer)}${q.correct === true ? " ✓" : q.correct === false ? " ✗" : ""}${q.score ? ` · ${q.score} 分` : ""}</div>`
@@ -558,8 +560,10 @@ function renderWork(page) {
       ${prev}
     </div>`;
   }).join("");
-  $("#workSubmit").disabled = false;
-  $("#workHint").textContent = "提交后服务端会立即判分；未通过可在允许次数内重做。";
+  $("#workSubmit").disabled = readOnly;
+  $("#workHint").textContent = readOnly
+    ? "该测验当前为只读（已完成或不可作答），仅显示题目和历史答案。"
+    : "提交后服务端会立即判分；未通过可在允许次数内重做。";
 }
 
 function closeWork() {
@@ -588,6 +592,11 @@ async function submitWork() {
   const w = state.work;
   const c = state.course;
   if (!w || !c) return;
+  if (w.page?.readOnly) {
+    $("#workMsg").textContent = "该测验当前为只读，不能提交。";
+    $("#workMsg").className = "msg bad";
+    return;
+  }
   const answers = collectWorkAnswers();
   if (!Object.values(answers).some((v) => v)) {
     $("#workMsg").textContent = "请至少作答一道题。";

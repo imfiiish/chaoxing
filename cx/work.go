@@ -50,6 +50,7 @@ type WorkPage struct {
 	Questions     []WorkQuestion `json:"questions"`
 	FontURL       string         `json:"fontUrl,omitempty"`
 	NeedsFont     bool           `json:"needsFont"`
+	ReadOnly      bool           `json:"readOnly"`
 
 	Fields    map[string]string `json:"-"`
 	SubmitURL string            `json:"-"`
@@ -71,7 +72,7 @@ var (
 	workInputRe       = regexp.MustCompile(`(?is)<input\b[^>]*>`)
 	workAttrRe        = regexp.MustCompile(`(?is)([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"`)
 	workFormRe        = regexp.MustCompile(`(?is)<form\b[^>]*action="([^"]*addStudentWorkNew[^"]*)"`)
-	workAnswerNameRe  = regexp.MustCompile(`name="answer(\d+)"`)
+	workAnswerNameRe  = regexp.MustCompile(`(?is)(?:name|id)="answer(\d+)"`)
 	workQuestionIDRe  = regexp.MustCompile(`id="question(\d+)"`)
 	workNextQRe       = regexp.MustCompile(`id="question\d+"`)
 	workOptionLiRe    = regexp.MustCompile(`(?is)<li\b[^>]*qid="\d+"[^>]*>.*?</li>`)
@@ -94,6 +95,8 @@ var (
 	workFontNoQuoteRe = regexp.MustCompile(`(?s)@font-face\s*\{[^}]*font-family:\s*['"]font-cxsecret['"][^}]*src:\s*url\(\s*(data:[^)\s]+)\s*\)`)
 	workTitleRe       = regexp.MustCompile(`(?s)class="ceyan_name"[^>]*>\s*<h3>(.*?)</h3>`)
 	workStatusRe      = regexp.MustCompile(`(?s)class="fr testTit_status"[^>]*>(.*?)</div>`)
+	workPageTitleRe   = regexp.MustCompile(`(?is)<title>(.*?)</title>`)
+	workAssistantRe   = regexp.MustCompile(`initAssistantCeyan\('question\d+'\s*,\s*'(\d+)'\s*,\s*'([^']*)'`)
 	workTagRe         = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
@@ -164,15 +167,31 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 	page.ChapterID = chapterID
 	page.Referer = doURL + "?" + params.Encode()
 
+	// The page may already be a review page (redo disabled / graded). Parse it
+	// directly before trying the dedicated review endpoint.
+	if len(page.Questions) == 0 {
+		mergeWorkReview(page, body)
+	}
+
 	// The review page renders the same questions as plain text and may expose
 	// previous answers/scores. It is optional: fall back to the work page.
-	if answerID := page.Fields["workAnswerId"]; answerID != "" {
+	answerID := page.Fields["workAnswerId"]
+	if answerID == "" {
+		answerID = workHiddenValueByID(string(body), "workAnswerId")
+	}
+	if answerID != "" {
 		reviewParams := cloneValues(params)
 		reviewParams.Set("workAnswerId", answerID)
 		reviewURL := mooc1 + "/mooc-ans/work/selectWorkQuestionYiPiYue"
 		if _, review, rerr := c.get(reviewURL, reviewParams, page.Referer); rerr == nil {
 			mergeWorkReview(page, review)
 		}
+	}
+	if len(page.Questions) == 0 {
+		return nil, workParseError(page, string(body))
+	}
+	if page.SubmitURL == "" {
+		page.ReadOnly = true
 	}
 	if !page.NeedsFont {
 		page.FontURL = ""
@@ -329,9 +348,24 @@ func workFormOptions(block string) []WorkOption {
 
 func mergeWorkReview(page *WorkPage, body []byte) {
 	review := parseWorkReview(string(body))
+	if len(review) == 0 {
+		return
+	}
+	if len(page.Questions) == 0 {
+		for i := range review {
+			review[i].Obfuscated = false
+		}
+		page.Questions = review
+		page.NeedsFont = false
+		return
+	}
+	byID := map[string]WorkQuestion{}
+	for _, r := range review {
+		byID[r.ID] = r
+	}
 	for i := range page.Questions {
 		q := &page.Questions[i]
-		r, ok := review[q.ID]
+		r, ok := byID[q.ID]
 		if !ok {
 			continue
 		}
@@ -342,6 +376,9 @@ func mergeWorkReview(page *WorkPage, body []byte) {
 		if len(r.Options) > 0 {
 			q.Options = r.Options
 			q.Obfuscated = false
+		}
+		if q.Type < 0 && r.Type >= 0 {
+			q.Type = r.Type
 		}
 		if q.TypeName == "" {
 			q.TypeName = r.TypeName
@@ -360,21 +397,79 @@ func mergeWorkReview(page *WorkPage, body []byte) {
 	}
 }
 
-func parseWorkReview(s string) map[string]WorkQuestion {
-	out := map[string]WorkQuestion{}
+func parseWorkReview(s string) []WorkQuestion {
+	var out []WorkQuestion
+	seen := map[string]bool{}
 	for _, m := range workQuestionIDRe.FindAllStringSubmatch(s, -1) {
 		qid := m[1]
-		if _, ok := out[qid]; ok {
+		if seen[qid] {
 			continue
 		}
+		seen[qid] = true
 		block := workQuestionBlock(s, qid)
-		q := WorkQuestion{ID: qid}
+		q := WorkQuestion{ID: qid, Type: -1}
 		q.TypeName, q.Title = workQuestionTitle(block)
+		if t, name := workReviewType(block); t >= 0 {
+			q.Type = t
+			if name != "" {
+				q.TypeName = name
+			}
+		}
 		q.Options = workReviewOptions(block)
 		q.Answer, q.Correct, q.Score, q.CorrectAnswer = workReviewAnswer(block)
-		out[qid] = q
+		out = append(out, q)
 	}
 	return out
+}
+
+func workReviewType(block string) (int, string) {
+	m := workAssistantRe.FindStringSubmatch(block)
+	if len(m) < 3 {
+		return -1, ""
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return -1, ""
+	}
+	return n, strings.TrimSpace(m[2])
+}
+
+func workParseError(page *WorkPage, body string) error {
+	notice := workPageNotice(body)
+	parts := []string{notice}
+	if page.Title != "" && page.Title != notice {
+		parts = append(parts, "页面标题："+page.Title)
+	}
+	if page.Status != "" {
+		parts = append(parts, "状态："+page.Status)
+	}
+	return fmt.Errorf("未解析到题目（%s）", strings.Join(parts, "，"))
+}
+
+func workHiddenValueByID(s, id string) string {
+	re := regexp.MustCompile(`(?is)<input[^>]*id="` + regexp.QuoteMeta(id) + `"[^>]*>`)
+	tag := re.FindString(s)
+	if tag == "" {
+		return ""
+	}
+	return workAttrs(tag)["value"]
+}
+
+var workNoticeKeys = []string{
+	"此作业已被老师删除", "作业已截止", "已过截止时间", "作业已过期",
+	"未到开始时间", "还未开始", "未开放", "没有权限", "请重新登录", "提交失败",
+}
+
+func workPageNotice(s string) string {
+	for _, key := range workNoticeKeys {
+		if strings.Contains(s, key) {
+			return key
+		}
+	}
+	if title := stripWorkText(workMeta(s, workPageTitleRe)); title != "" {
+		return title
+	}
+	return "页面中没有题目"
 }
 
 func workReviewOptions(block string) []WorkOption {
@@ -487,8 +582,8 @@ func (c *Client) SubmitWork(courseID, clazzID, cpi, chapterID int64, jobID strin
 	if err != nil {
 		return nil, err
 	}
-	if page.SubmitURL == "" {
-		return nil, errors.New("未找到测验提交地址，可能页面结构已变化")
+	if page.ReadOnly || page.SubmitURL == "" {
+		return nil, errors.New("该测验当前不可作答（已完成或已截止）")
 	}
 	if len(page.Questions) == 0 {
 		return nil, errors.New("未解析到题目，可能页面结构已变化")
