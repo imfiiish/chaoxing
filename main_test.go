@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"chaoxing/cx"
+	"github.com/imfiiish/chaoxing/cx"
 )
 
 func TestIsWorkTask(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"chaoxing/cx"
+	"github.com/imfiiish/chaoxing/cx"
 )
 
 const accountsFile = "accounts.json"

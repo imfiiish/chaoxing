@@ -1,4 +1,4 @@
-module chaoxing
+module github.com/imfiiish/chaoxing
 
 go 1.22
 

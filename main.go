@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"chaoxing/cx"
+	"github.com/imfiiish/chaoxing/cx"
 )
 
 //go:embed web
