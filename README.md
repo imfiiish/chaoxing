@@ -199,13 +199,13 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 启动任务示例：
 
 ```bash
-curl -X POST localhost:8090/api/accounts/18928973343/jobs \
+curl -X POST localhost:8090/api/accounts/13800000000/jobs \
   -H 'Content-Type: application/json' -d '{
-  "courseId": 268046854,
-  "clazzId": 157135440,
-  "cpi": 499714365,
-  "courseName": "形势与政策（2026年秋）",
-  "jobIds": ["1787803708536409"],
+  "courseId": 100000001,
+  "clazzId": 200000002,
+  "cpi": 300000003,
+  "courseName": "课程名称",
+  "jobIds": ["1700000000000000"],
   "interval": 60,
   "concurrency": 3,
   "autoResolve": false
@@ -271,6 +271,16 @@ curl -X POST localhost:8090/api/accounts/18928973343/jobs \
 | 测验提交 | `POST mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb` |
 | 图片 | `photo.chaoxing.com`、`p.ananas.chaoxing.com`、`*.cldisk.com` |
 
+## 开发 / 构建
+
+```bash
+go build -o chaoxing .    # 编译（前端已 embed 进二进制）
+go test ./...            # 测试：字体解码、答案规范化、接口重试等
+```
+
+依赖：Go 1.22+，第三方依赖只有 `golang.org/x/image` 和 `golang.org/x/text`。
+可选：本机安装思源黑体 / Noto Sans CJK 后，才能解码章节测验的反爬字体。
+
 ## 当前范围
 
 已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**在线作答与提交**（手动选择答案）。
@@ -296,3 +306,13 @@ chaoxing/
 ├── .env.example
 └── accounts.json        账号密码（运行时生成，已 gitignore）
 ```
+
+## 免责声明
+
+本项目用于学习 Go 与抓包分析，请只操作自己的账号。使用本项目产生的任何后果
+（包括但不限于账号被风控 / 封禁、违反学校或平台规定）由使用者自行承担。
+请勿用于商业用途或批量代刷。
+
+## License
+
+[MIT](LICENSE)

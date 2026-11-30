@@ -1,4 +1,25 @@
+# 本地账号 / 配置（含密码，绝对不要提交）
 .env
-chaoxing
 accounts.json
 accounts.json.tmp
+
+# 编译产物
+/chaoxing
+*.exe
+*.test
+*.out
+dist/
+
+# Python 虚拟环境 / 可选 OCR 依赖（如安装到本地）
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+*.swp
