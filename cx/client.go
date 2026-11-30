@@ -17,7 +17,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -87,6 +86,12 @@ type Client struct {
 	tasksMu    sync.Mutex
 	tasksCache map[string]taskCacheEntry
 
+	// Cookie login (see cookie.go). cookies is the pasted header, kept in a
+	// separate lock because resetSession can be called while mu is held.
+	cookiesMu    sync.Mutex
+	cookies      []*http.Cookie
+	cookieHeader string
+
 	cache *ttlCache
 
 	warmMu   sync.Mutex
@@ -155,16 +160,15 @@ var sharedTransport = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
-func newHTTPClient() *http.Client {
-	jar, _ := cookiejar.New(nil)
-	return &http.Client{Jar: jar, Transport: sharedTransport, Timeout: 40 * time.Second}
+func newHTTPClient(bootstrap []*http.Cookie) *http.Client {
+	return &http.Client{Jar: newCookieStore(bootstrap), Transport: sharedTransport, Timeout: 40 * time.Second}
 }
 
 func New(phone, password string) *Client {
 	return &Client{
 		Phone:    phone,
 		Password: password,
-		http:     newHTTPClient(),
+		http:     newHTTPClient(nil),
 		cache:    newTTLCache(),
 	}
 }
@@ -177,7 +181,7 @@ func (c *Client) httpClient() *http.Client {
 
 func (c *Client) resetSession() {
 	c.sessionMu.Lock()
-	c.http = newHTTPClient()
+	c.http = newHTTPClient(c.bootstrapCookies())
 	c.sessionMu.Unlock()
 	if c.cache != nil {
 		c.cache.invalidate("")
@@ -220,11 +224,22 @@ func (c *Client) Login(force bool) (*Me, error) {
 	if c.logout && !force {
 		return nil, ErrAuth
 	}
-	if !c.HasCredentials() {
-		return nil, errors.New("请输入账号和密码")
-	}
 	if c.me != nil && time.Since(c.loggedAt) < 10*time.Minute {
 		return c.me, nil
+	}
+	if !c.HasCredentials() {
+		if !c.HasCookies() {
+			return nil, errors.New("请输入账号和密码，或粘贴浏览器 Cookie")
+		}
+		// Cookie session: the jar already carries the pasted header. Do not
+		// reset it here, so cookies refreshed by the server survive the retry.
+		me, err := c.loadMe()
+		if err != nil {
+			return nil, cookieSessionError(err)
+		}
+		c.me = me
+		c.loggedAt = time.Now()
+		return me, nil
 	}
 	c.resetSession()
 
@@ -1864,6 +1879,11 @@ func (c *Client) SetCredentials(phone, password string) {
 	c.me = nil
 	c.loggedAt = time.Time{}
 	c.mu.Unlock()
+	// Password auth replaces a pasted cookie session.
+	c.cookiesMu.Lock()
+	c.cookies = nil
+	c.cookieHeader = ""
+	c.cookiesMu.Unlock()
 }
 
 // LoginWith switches to a new account (or updates the current credentials).

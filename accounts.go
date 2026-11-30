@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"os"
@@ -16,7 +18,8 @@ const accountsFile = "accounts.json"
 
 type storedAccount struct {
 	Phone    string `json:"phone"`
-	Password string `json:"password"`
+	Password string `json:"password,omitempty"`
+	Cookies  string `json:"cookies,omitempty"`
 }
 
 // Account is one Chaoxing login plus its own job queue. All state is isolated
@@ -25,6 +28,7 @@ type storedAccount struct {
 type Account struct {
 	Phone    string
 	Password string
+	Cookies  string
 
 	client  *cx.Client
 	manager *cx.Manager
@@ -34,11 +38,20 @@ type Account struct {
 	lastErr string
 }
 
-func newAccount(phone, password string) *Account {
+func newAccount(phone, password, cookies string) *Account {
+	if cookies != "" {
+		password = "" // cookie auth and password auth are exclusive
+	}
+	client := cx.New(phone, password)
+	if cookies != "" {
+		// Parsing errors surface again on the first login attempt.
+		_ = client.SetCookieHeader(cookies)
+	}
 	return &Account{
 		Phone:    phone,
 		Password: password,
-		client:   cx.New(phone, password),
+		Cookies:  cookies,
+		client:   client,
 		manager:  cx.NewManager(phone),
 		addedAt:  time.Now(),
 	}
@@ -71,10 +84,38 @@ func (a *Account) logout() {
 }
 
 func (a *Account) setPassword(password string) {
+	a.applyAuth(password, "")
+}
+
+// applyAuth stores the selected login method and hands it to the client.
+// A non-empty cookie string always wins over a password.
+func (a *Account) applyAuth(password, cookies string) {
 	a.mu.Lock()
-	a.Password = password
+	if cookies != "" {
+		a.Cookies, a.Password = cookies, ""
+	} else {
+		a.Password, a.Cookies = password, ""
+	}
 	a.mu.Unlock()
-	a.client.SetCredentials(a.Phone, password)
+	if cookies != "" {
+		_ = a.client.SetCookieHeader(cookies)
+	} else {
+		a.client.SetCredentials(a.Phone, password)
+	}
+}
+
+// useCookies switches to cookie auth using an already validated session.
+func (a *Account) useCookies(raw string, me *cx.Me) error {
+	if err := a.client.AdoptCookies(raw, me); err != nil {
+		return err
+	}
+	header := a.client.CookieHeader()
+	a.mu.Lock()
+	a.Cookies = header
+	a.Password = ""
+	a.lastErr = ""
+	a.mu.Unlock()
+	return nil
 }
 
 func (a *Account) creds() (string, string) {
@@ -83,11 +124,30 @@ func (a *Account) creds() (string, string) {
 	return a.Phone, a.Password
 }
 
+func (a *Account) authState() (phone, password, cookies string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Phone, a.Password, a.Cookies
+}
+
+func (a *Account) authKind() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case a.Cookies != "":
+		return "cookie"
+	case a.Password != "":
+		return "password"
+	}
+	return ""
+}
+
 func (a *Account) view() AccountView {
 	phone, _ := a.creds()
 	v := AccountView{
 		ID:         phone,
 		Phone:      phone,
+		Auth:       a.authKind(),
 		Added:      a.addedAt,
 		ActiveJobs: 0,
 	}
@@ -98,6 +158,9 @@ func (a *Account) view() AccountView {
 		v.School = me.School
 		v.Avatar = me.Avatar
 		v.UID = me.UID
+		if me.Phone != "" {
+			v.Phone = me.Phone
+		}
 	}
 	a.mu.Lock()
 	v.Error = a.lastErr
@@ -109,6 +172,7 @@ func (a *Account) view() AccountView {
 type AccountView struct {
 	ID         string    `json:"id"`
 	Phone      string    `json:"phone"`
+	Auth       string    `json:"auth,omitempty"` // password or cookie
 	LoggedIn   bool      `json:"loggedIn"`
 	Name       string    `json:"name,omitempty"`
 	School     string    `json:"school,omitempty"`
@@ -149,20 +213,25 @@ func (h *Hub) seed() {
 		if err := json.Unmarshal(data, &list); err == nil {
 			for _, sa := range list {
 				sa.Phone = strings.TrimSpace(sa.Phone)
-				if sa.Phone != "" {
-					h.addLocked(sa.Phone, sa.Password)
+				sa.Cookies = strings.TrimSpace(sa.Cookies)
+				if sa.Phone == "" && sa.Cookies == "" {
+					continue
 				}
+				if sa.Phone == "" {
+					sa.Phone = cookieAccountID(sa.Cookies)
+				}
+				h.addLocked(sa.Phone, sa.Password, sa.Cookies)
 			}
 			return
 		}
 	}
 	// First run (or unreadable file): import accounts from the environment.
 	for _, sa := range parseAccountsEnv(os.Getenv("CX_ACCOUNTS")) {
-		h.addLocked(sa.Phone, sa.Password)
+		h.addLocked(sa.Phone, sa.Password, "")
 	}
 	if len(h.accounts) == 0 {
 		if phone := strings.TrimSpace(os.Getenv("CX_PHONE")); phone != "" {
-			h.addLocked(phone, os.Getenv("CX_PASSWORD"))
+			h.addLocked(phone, os.Getenv("CX_PASSWORD"), "")
 		}
 	}
 	if len(h.accounts) > 0 {
@@ -186,21 +255,50 @@ func parseAccountsEnv(raw string) []storedAccount {
 	return out
 }
 
-func (h *Hub) addLocked(phone, password string) *Account {
+// cookieAccountID derives a stable id for a hand-edited accounts.json entry
+// that only has a cookies field. The UI always persists the phone number, so
+// this is only a fallback.
+func cookieAccountID(raw string) string {
+	for _, part := range strings.Split(raw, ";") {
+		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "_uid", "uid", "puid":
+			if v := strings.TrimSpace(value); v != "" {
+				return "cookie-" + v
+			}
+		}
+	}
+	sum := sha1.Sum([]byte(raw))
+	return "cookie-" + hex.EncodeToString(sum[:])[:10]
+}
+
+func (h *Hub) addLocked(phone, password, cookies string) *Account {
 	if a, ok := h.accounts[phone]; ok {
-		a.setPassword(password)
+		a.applyAuth(password, cookies)
 		return a
 	}
-	a := newAccount(phone, password)
+	a := newAccount(phone, password, cookies)
 	h.accounts[phone] = a
 	h.order = append(h.order, phone)
 	return a
 }
 
-// Add inserts (or updates) an account and persists the list.
+// Add inserts (or updates) a password account and persists the list.
 func (h *Hub) Add(phone, password string) *Account {
 	h.mu.Lock()
-	a := h.addLocked(phone, password)
+	a := h.addLocked(phone, password, "")
+	h.mu.Unlock()
+	_ = h.save()
+	return a
+}
+
+// AddCookies inserts (or updates) an account that logs in with browser cookies.
+func (h *Hub) AddCookies(phone, cookies string) *Account {
+	h.mu.Lock()
+	a := h.addLocked(phone, "", cookies)
 	h.mu.Unlock()
 	_ = h.save()
 	return a
@@ -324,8 +422,8 @@ func (h *Hub) save() error {
 	list := make([]storedAccount, 0, len(h.order))
 	for _, id := range h.order {
 		if a, ok := h.accounts[id]; ok {
-			phone, password := a.creds()
-			list = append(list, storedAccount{Phone: phone, Password: password})
+			phone, password, cookies := a.authState()
+			list = append(list, storedAccount{Phone: phone, Password: password, Cookies: cookies})
 		}
 	}
 	h.mu.RUnlock()

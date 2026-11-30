@@ -41,6 +41,7 @@ func main() {
 	mux.HandleFunc("DELETE /api/accounts/{id}", handleDeleteAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/login", handleAccountLogin)
 	mux.HandleFunc("POST /api/accounts/{id}/relogin", handleAccountLogin)
+	mux.HandleFunc("POST /api/accounts/{id}/cookies", handleAccountCookies)
 	mux.HandleFunc("POST /api/accounts/{id}/logout", handleAccountLogout)
 	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
@@ -104,14 +105,19 @@ func handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone    string `json:"phone"`
 		Password string `json:"password"`
+		Cookies  string `json:"cookies"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "参数错误")
 		return
 	}
 	req.Phone = strings.TrimSpace(req.Phone)
+	if cookies := strings.TrimSpace(req.Cookies); cookies != "" {
+		addCookieAccount(w, req.Phone, cookies)
+		return
+	}
 	if req.Phone == "" || req.Password == "" {
-		writeErr(w, 400, "请输入手机号和密码")
+		writeErr(w, 400, "请输入手机号和密码，或粘贴浏览器 Cookie")
 		return
 	}
 	acct := hub.Add(req.Phone, req.Password)
@@ -122,6 +128,82 @@ func handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		"account": view,
 		"error":   view.Error,
 	})
+}
+
+// addCookieAccount validates pasted cookies with a throwaway client, derives
+// the account id from the returned profile and adopts that session, so the
+// cookies are only sent to sso once.
+func addCookieAccount(w http.ResponseWriter, wantedPhone, cookies string) {
+	probe := cx.New("", "")
+	me, err := probe.LoginWithCookies(cookies)
+	if err != nil {
+		writeErr(w, 401, err.Error())
+		return
+	}
+	phone := strings.TrimSpace(me.Phone)
+	if wantedPhone != "" {
+		if phone != "" && phone != wantedPhone {
+			writeErr(w, 409, "该 Cookie 属于另一个账号，请勿混用")
+			return
+		}
+		phone = wantedPhone
+	}
+	if phone == "" {
+		phone = strings.TrimSpace(me.StudentNo)
+	}
+	if phone == "" {
+		phone = strings.TrimSpace(me.UID)
+	}
+	if phone == "" {
+		writeErr(w, 400, "无法从 Cookie 识别账号，请同时填写手机号")
+		return
+	}
+	acct := hub.AddCookies(phone, cookies)
+	if err := acct.useCookies(cookies, me); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = hub.save()
+	view := acct.view()
+	writeJSON(w, 200, map[string]any{"ok": true, "account": view})
+}
+
+// handleAccountCookies replaces an existing account's login with browser
+// cookies (used when the session expired or the password was changed).
+func handleAccountCookies(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Cookies string `json:"cookies"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	cookies := strings.TrimSpace(req.Cookies)
+	if cookies == "" {
+		writeErr(w, 400, "请粘贴浏览器 Cookie")
+		return
+	}
+	probe := cx.New("", "")
+	me, err := probe.LoginWithCookies(cookies)
+	if err != nil {
+		writeErr(w, 401, err.Error())
+		return
+	}
+	phone, _, _ := acct.authState()
+	if me.Phone != "" && phone != "" && me.Phone != phone && !strings.HasPrefix(phone, "cookie-") {
+		writeErr(w, 409, fmt.Sprintf("该 Cookie 属于账号 %s，不是当前账号", me.Phone))
+		return
+	}
+	if err := acct.useCookies(cookies, me); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = hub.save()
+	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
 }
 
 func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {

@@ -12,6 +12,7 @@ const state = {
   starting: false,
   work: null,
   workByJob: new Map(),
+  cookieAccount: null,
   pollTimer: null,
   lastRunning: false,
   drawerCache: {},
@@ -172,6 +173,7 @@ function renderAccounts() {
         <div class="meta">${esc(a.phone)}${a.school ? " · " + esc(a.school) : ""}</div>
         <div class="badges">
           ${status}
+          ${a.auth === "cookie" ? '<span class="pill">Cookie 登录</span>' : ""}
           ${a.activeJobs ? `<span class="pill">${a.activeJobs} 个任务运行中</span>` : ""}
           ${a.totalJobs ? `<span class="pill">${a.totalJobs} 个历史任务</span>` : ""}
         </div>
@@ -180,6 +182,7 @@ function renderAccounts() {
       <div class="acc-actions">
         <button class="tiny primary" data-open="${esc(a.id)}">查看课程</button>
         <button class="tiny ghost" data-relogin="${esc(a.id)}">重登</button>
+        <button class="tiny ghost" data-cookie="${esc(a.id)}" title="粘贴 / 更新浏览器 Cookie">Cookie</button>
         <button class="tiny ghost" data-logout="${esc(a.id)}" ${a.loggedIn ? "" : "disabled"}>退出</button>
         <button class="tiny danger" data-delete="${esc(a.id)}">删除</button>
       </div>
@@ -203,6 +206,12 @@ function renderAccounts() {
       }
       await refreshAccounts();
       if (el.dataset.relogin === state.accountId) await loadCourses();
+    };
+  });
+  grid.querySelectorAll("[data-cookie]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      openCookieDialog(el.dataset.cookie);
     };
   });
   grid.querySelectorAll("[data-logout]").forEach((el) => {
@@ -265,6 +274,93 @@ async function addAccount(ev) {
   } catch (e) {
     msg.className = "msg bad";
     msg.textContent = "添加失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function addCookieAccount(ev) {
+  ev.preventDefault();
+  const cookies = $("#newCookies").value.trim();
+  const phone = $("#newCookiePhone").value.trim();
+  const msg = $("#addCookieMsg");
+  if (!cookies) {
+    msg.className = "msg bad";
+    msg.textContent = "请粘贴浏览器 Cookie";
+    return;
+  }
+  const btn = $("#addCookieBtn");
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在校验 Cookie 并登录…";
+  try {
+    const data = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify(phone ? { phone, cookies } : { cookies }),
+    });
+    const acc = data.account || {};
+    msg.className = "msg good";
+    msg.textContent = `已添加并登录：${acc.name || acc.phone || phone || acc.id}`;
+    $("#newCookies").value = "";
+    $("#newCookiePhone").value = "";
+    await refreshAccounts();
+    await openAccount(acc.id || phone);
+  } catch (e) {
+    msg.className = "msg bad";
+    msg.textContent = "Cookie 登录失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openCookieDialog(id) {
+  state.cookieAccount = id;
+  const name = accountById(id);
+  $("#cookieAccountName").textContent = name
+    ? `${name.name || name.phone}（${name.phone}）` : id;
+  $("#cookieInput").value = "";
+  const msg = $("#cookieDialogMsg");
+  msg.className = "msg";
+  msg.textContent = "";
+  const dlg = $("#cookieDialog");
+  if (!dlg.open) dlg.showModal();
+  setTimeout(() => $("#cookieInput").focus(), 30);
+}
+
+function closeCookieDialog() {
+  state.cookieAccount = null;
+  const dlg = $("#cookieDialog");
+  if (dlg.open) dlg.close();
+}
+
+async function saveCookie() {
+  const id = state.cookieAccount;
+  if (!id) return;
+  const cookies = $("#cookieInput").value.trim();
+  const msg = $("#cookieDialogMsg");
+  if (!cookies) {
+    msg.className = "msg bad";
+    msg.textContent = "请粘贴浏览器 Cookie";
+    return;
+  }
+  const btn = $("#cookieSave");
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在校验 Cookie…";
+  try {
+    const data = await api(acctPath(id, "/cookies"), {
+      method: "POST",
+      body: JSON.stringify({ cookies }),
+    });
+    const acc = data.account || {};
+    msg.className = "msg good";
+    msg.textContent = `校验成功：${acc.name || acc.phone || id}`;
+    await refreshAccounts();
+    if (state.accountId === id) await loadCourses();
+    setTimeout(closeCookieDialog, 700);
+  } catch (e) {
+    msg.className = "msg bad";
+    msg.textContent = "Cookie 登录失败：" + e.message;
   } finally {
     btn.disabled = false;
   }
@@ -1501,6 +1597,13 @@ function renderJobs() {
 
 function bindEvents() {
   $("#addAccountForm").addEventListener("submit", addAccount);
+  $("#cookieAccountForm").addEventListener("submit", addCookieAccount);
+  $("#cookieClose").onclick = closeCookieDialog;
+  $("#cookieSave").onclick = saveCookie;
+  $("#cookieDialog").addEventListener("cancel", () => { state.cookieAccount = null; });
+  $("#cookieDialog").addEventListener("click", (ev) => {
+    if (ev.target === $("#cookieDialog")) closeCookieDialog();
+  });
   $("#loginAllBtn").onclick = loginAll;
   $("#refreshAccounts").onclick = () => refreshAccounts();
   $("#refreshCourses").onclick = () => loadCourses(true);

@@ -38,6 +38,18 @@
           <button class="primary" id="addAccountBtn" type="submit">添加并登录</button>
         </form>
         <p id="addMsg" class="msg"></p>
+        <details class="cookie-add">
+          <summary>没有密码 / 密码登录被拦截？用浏览器 Cookie 登录</summary>
+          <form id="cookieAccountForm" class="add-form">
+            <label class="wide">Cookie
+              <textarea id="newCookies" rows="2" autocomplete="off" spellcheck="false"
+                placeholder="开发者工具 → Network → 任意 chaoxing.com 请求 → Request Headers → 复制整段 Cookie"></textarea>
+            </label>
+            <label>手机号（可选，留空自动识别）<input id="newCookiePhone" autocomplete="off" placeholder="留空自动识别" /></label>
+            <button class="primary" id="addCookieBtn" type="submit">用 Cookie 登录</button>
+          </form>
+          <p id="addCookieMsg" class="msg"></p>
+        </details>
       </div>
       <div id="accountGrid" class="account-grid"></div>
     </section>
@@ -104,8 +116,33 @@
     </div>
   </dialog>
 
+  <dialog id="cookieDialog" class="work-dialog cookie-dialog">
+    <div class="work-head">
+      <div>
+        <h3>用 Cookie 登录</h3>
+        <p id="cookieAccountName" class="muted"></p>
+      </div>
+      <button id="cookieClose" class="ghost small" type="button">关闭</button>
+    </div>
+    <p class="cookie-hint muted">
+      开发者工具 → Network → 任意 <code>chaoxing.com</code> 请求 → Request Headers → 复制整段 Cookie。
+      需要包含登录态（如 <code>_uid</code>、<code>_d</code>、<code>UID</code>、<code>uf</code>、<code>fid</code>）。
+    </p>
+    <div class="cookie-body">
+      <label>Cookie
+        <textarea id="cookieInput" rows="6" autocomplete="off" spellcheck="false"
+          placeholder="_uid=...; _d=...; UID=...; uf=...; fid=..."></textarea>
+      </label>
+    </div>
+    <p id="cookieDialogMsg" class="msg"></p>
+    <div class="work-foot">
+      <span class="muted">校验成功后，该账号改为 Cookie 登录（不再保存密码）。</span>
+      <button id="cookieSave" class="primary" type="button">校验并保存</button>
+    </div>
+  </dialog>
+
   <footer>
-    <span>仅用于自己的账号。账号密码保存在本机 accounts.json（已加入 .gitignore），任务在服务端按真实观看时长累计。</span>
+    <span>仅用于自己的账号。账号密码或 Cookie 保存在本机 accounts.json（已加入 .gitignore），任务在服务端按真实观看时长累计。</span>
   </footer>
 
   <script src="/app.js"></script>
