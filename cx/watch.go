@@ -390,7 +390,7 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	case <-ctx.Done():
 		return false, context.Canceled
 	}
-	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	atts, defaults, err := c.chapterCardsCached(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
 	}
@@ -443,6 +443,11 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	if err != nil {
 		return false, err
 	}
+	// videojs-ext signs with mArg.defaults.userid, not with the sso uid.
+	userID := strOf(defaults["userid"])
+	if userID == "" {
+		userID = me.UID
+	}
 	start := int(att.PlayTime / 1000)
 	if start < 0 || start >= duration-2 {
 		start = 0
@@ -479,7 +484,7 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	base := VideoLogParams{
 		ClazzID:             course.ClazzID,
 		Cpi:                 course.Cpi,
-		UserID:              me.UID,
+		UserID:              userID,
 		CourseID:            course.CourseID,
 		JobID:               att.JobID,
 		ObjectID:            att.ObjectID,
@@ -600,7 +605,7 @@ func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v
 		name = v.Name
 	}
 	logf("  提交文档任务：%s", shortName(name))
-	if err := c.MarkDocument(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken); err != nil {
+	if err := c.MarkDocument(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken, att.MicroTopicID); err != nil {
 		return false, fmt.Errorf("提交文档任务失败: %w", err)
 	}
 	return true, nil

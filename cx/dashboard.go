@@ -335,7 +335,10 @@ func (c *Client) ChapterExams(courseID, clazzID, cpi int64) (map[string]any, err
 				"workId":           pick(row, "workId"),
 			})
 		}
-		return map[string]any{"items": items, "total": len(results)}, nil
+		// results also carries one group header row per chapter; only rows
+		// with workId are real quizzes. Report the filtered count, not the raw
+		// row count, so the UI total matches the list.
+		return map[string]any{"items": items, "total": len(items)}, nil
 	})
 }
 

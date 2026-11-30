@@ -21,6 +21,16 @@ GET https://mooc1.chaoxing.com/mooc-ans/job/document
 | `courseid` | Course ID | |
 | `clazzid` | Class ID | |
 | `jtoken` | `mArg.attachments[].jtoken` | Top-level attachment field, not under `property` |
+| `checkMicroTopic` | fixed | `true` |
+| `microTopicId` | `mArg.attachments[].microTopicId` | Usually absent; `documentJob.js` serialises the missing value as `undefined` |
+| `courseEngineInfo` | fixed | `false` unless the page is inside the task engine |
+
+Verified against `ananas/ueditor/documentJob.js` `finishJob()`:
+
+```
+/mooc-ans/job/document?jobid={0}&knowledgeid={1}&courseid={2}&clazzid={3}
+  &jtoken={4}&checkMicroTopic=true&microTopicId={6}&courseEngineInfo=false
+```
 
 Required headers:
 
@@ -71,6 +81,28 @@ Document response (excerpt):
 Note: `pdf` / `http` / `download` are signed media URLs and often return 403
 when opened directly in a browser. Do not expose them to the frontend; showing
 `pagenum`, the file name and similar metadata is enough.
+
+## Chapter study page and cards
+
+The chapter page is loaded in two steps: `studentstudyAjax` returns the card
+shell (and `#cardcount`), then `knowledge/cards` is loaded once per card
+(`num` is 0-based) and embeds `mArg`.
+
+```
+GET https://mooc1.chaoxing.com/mooc-ans/mycourse/studentstudyAjax
+    ?courseId=&clazzid=&chapterId=&cpi=
+    &verificationcode=&mooc2=1&toComputer=false&microTopicId=0
+    &editorPreview=0&isPreviewVideo=false&videoWidth=0&videoHeight=0
+    &targetVideoJobId=&cardIndex=0
+
+GET https://mooc1.chaoxing.com/mooc-ans/knowledge/cards
+    ?clazzid=&courseid=&knowledgeid=&num=&ut=s&cpi=
+    &v=2025-0424-1038-4&mooc2=1&isMicroCourse=false&editorPreview=0&crossId=0
+```
+
+The study page builds the cards URL with `v=2025-0424-1038-4` and
+`crossId=0`; the server currently serves the same `mArg` for older `v` values,
+but keep them in sync with the page.
 
 ## mArg.attachments: document
 
@@ -149,6 +181,19 @@ in the attachment parser so the feature can be extended later.
 | `property.worktype` | For example `workA` |
 | `property.title` | Display name (e.g. "随堂测试") |
 
+## mArg.attachments: other module types
+
+`type` is the module family, not the progress-API task type. Two mismatches are
+worth remembering:
+
+| `mArg.attachments[].type` | `property.module` | Progress-API `type` | Notes |
+| --- | --- | --- | --- |
+| `video` | `insertvideo` | 视频 | `attDuration`, `property.rt`, `isPassed`, `headOffset` |
+| `video` | `insertaudio` | 音频 | No `attDuration` / `property.rt`; rate falls back to `otherInfo` `-rt_d` → `0.9`, duration comes from `/ananas/status` |
+| `document` | `insertdoc` | 文档 | `jtoken`, `enc`; `property.pagenum` is a string |
+| `workid` | `work` | 章节测验 | `property.workid` + `worktype`; see work flow |
+| (missing) | `insertbbs` | 讨论 | No `jobid`/`objectid`; not a task point |
+
 ## mArg.defaults (excerpt)
 
 | Field | Description |
@@ -158,9 +203,13 @@ in the attachment parser so the feature can be extended later.
 | `cardid`, `state` | Card ID / state |
 | `reportTimeInterval` | Default video report interval in seconds, commonly `60` |
 | `reportUrl` | Video heartbeat base URL `/mooc-ans/multimedia/log/a/{cpi}` |
-| `openc`, `enc` | Study page URL parameters |
 | `ktoken`, `mtEnc`, `defenc`, `qnenc` | Chapter context tokens |
 | `captureInterval`, `startCapture`, `endCapture` | Face/random capture settings; not needed for normal watching |
+
+`defaults` does **not** contain `enc` or `openc`. The course `enc` comes from
+`id="enc"` on `stat2/task/s/index`, `openc` from `var openc` on
+`stat2/study-data/index`. The heartbeat `userid` is `defaults.userid` (use it
+before falling back to the SSO uid).
 
 ## Course task-point completion: stu-job-info
 
@@ -277,13 +326,20 @@ Entry points:
 - The 32-hex id in `mArg.attachments[].property.workid` is the *work uuid*; it is
   what `oldWorkId` expects and what `work-<uuid>` job ids are built from, but it
   is not the numeric `workId`.
+- `worktype=workA` quizzes that live in a normal chapter **do** report a numeric
+  `workRelationId` in `stat2/task/s/progress/detail`, so `doHomeWorkNew` works
+  directly. Only hex-only attachments (knowledge-point quizzes,
+  `workRelationId: 0`) need `api/work`.
+- The real work module builds `api/work` with just
+  `api=1&workId=&jobid=&originJobId=&needRedirect=true&skipHeader=true`, but a
+  replay of exactly that set is rejected (403) for already-attempted quizzes;
+  the extra `knowledgeid/cpi/ut/clazzId/enc/mooc2/courseid/ktoken` this project
+  sends make it 302 reliably, so keep them.
 - `api/work` 302s to `doHomeWorkNew?...&workId=<numeric>&workAnswerId=<id>`, so
   the redirect target is both the page to parse and the parameter source for the
-  review request. `ktoken` is mandatory (it comes from `mArg.defaults.ktoken`
-  in `knowledge/cards`); `utenc` (from the study page) is accepted and only
-  needed by some accounts.
-- Knowledge-point quizzes report `workRelationId: 0` in
-  `stat2/task/s/progress/detail`, so `api/work` is the only way in.
+  review request. `ktoken` comes from `mArg.defaults.ktoken` in
+  `knowledge/cards`; `utenc` (from the study page) is accepted and only needed
+  by some accounts.
 
 Submission form (in addition to the hidden fields above):
 

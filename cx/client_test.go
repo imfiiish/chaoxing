@@ -1,6 +1,8 @@
 package cx
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -174,5 +176,128 @@ func TestTaskPointsStaleCache(t *testing.T) {
 	// A different course has no cache and must surface the failure.
 	if _, _, err := c.TaskPointsCached(1, 2, 4); err == nil {
 		t.Fatal("expected an error without credentials and cache")
+	}
+}
+
+func TestNormalizeAudioAttachment(t *testing.T) {
+	// Live insertaudio attachment: type=video, no attDuration and no property.rt.
+	raw := map[string]any{
+		"type":      "video",
+		"jobid":     "1747905136141888",
+		"objectId":  "626dab4025d088798022a8b6eb55f50d",
+		"otherInfo": "nodeId_1190996989-cpi_499714365-rt_d-ds_d-ff_d-vt_0-v_5-enc_657ac9&courseId=265300170",
+		"property": map[string]any{
+			"module":   "insertaudio",
+			"name":     "2-U1-Task2-Listen and complete.mp3",
+			"objectid": "626dab4025d088798022a8b6eb55f50d",
+		},
+	}
+	att := normalizeAttachment(raw, 0)
+	if att.Module != "insertaudio" || att.Type != "video" {
+		t.Fatalf("module/type = %q/%q", att.Module, att.Type)
+	}
+	if att.RT != "0.9" {
+		t.Fatalf("rt = %q, want 0.9 fallback from -rt_d", att.RT)
+	}
+	if strings.Contains(att.OtherInfo, "courseId") {
+		t.Fatalf("otherInfo still carries courseId: %q", att.OtherInfo)
+	}
+	if att.MicroTopicID != "" {
+		t.Fatalf("microTopicId = %q", att.MicroTopicID)
+	}
+}
+
+func TestNormalizeAttachmentRateFromOtherInfo(t *testing.T) {
+	raw := map[string]any{
+		"type":      "video",
+		"jobid":     "1747151106100145",
+		"objectId":  "96eee3e667ef2dfb1ce97032bbdb9c3e",
+		"otherInfo": "nodeId_1190996981-cpi_499714365-rt_0.7-ds_1-ff_1",
+	}
+	if att := normalizeAttachment(raw, 0); att.RT != "0.7" {
+		t.Fatalf("rt = %q, want the -rt_0.7 value", att.RT)
+	}
+	// property.rt keeps priority over otherInfo.
+	raw["property"] = map[string]any{"rt": "0.5"}
+	if att := normalizeAttachment(raw, 0); att.RT != "0.5" {
+		t.Fatalf("rt = %q, want property.rt", att.RT)
+	}
+}
+
+func TestNormalizeAttachmentMicroTopicID(t *testing.T) {
+	raw := map[string]any{
+		"type":         "document",
+		"jobid":        "1792137406466244",
+		"jtoken":       "jt",
+		"microTopicId": 42,
+		"property":     map[string]any{"module": "insertdoc", "objectid": "o"},
+	}
+	if att := normalizeAttachment(raw, 0); att.MicroTopicID != "42" {
+		t.Fatalf("microTopicId = %q", att.MicroTopicID)
+	}
+}
+
+func TestDocumentJobParams(t *testing.T) {
+	p := documentJobParams(265300170, 158089650, 1190996981, "1792137406466244", "jt", "")
+	if got := p.Get("microTopicId"); got != "undefined" {
+		t.Fatalf("microTopicId = %q, want the documentJob.js placeholder", got)
+	}
+	for k, want := range map[string]string{
+		"jobid": "1792137406466244", "knowledgeid": "1190996981",
+		"courseid": "265300170", "clazzid": "158089650", "jtoken": "jt",
+		"checkMicroTopic": "true", "courseEngineInfo": "false",
+	} {
+		if got := p.Get(k); got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if got := documentJobParams(1, 2, 3, "j", "t", "77").Get("microTopicId"); got != "77" {
+		t.Fatalf("microTopicId = %q, want passthrough", got)
+	}
+}
+
+func TestVideoLogQueryMatchesPlayer(t *testing.T) {
+	p := VideoLogParams{
+		ClazzID: 158089650, Cpi: 499714365, UserID: "416032688",
+		CourseID: 265300170, JobID: "1747151106100145",
+		ObjectID:  "96eee3e667ef2dfb1ce97032bbdb9c3e",
+		OtherInfo: "nodeId_1190996981-cpi_499714365", AttDuration: 258,
+		AttDurationEnc: "enc123", VideoFaceCaptureEnc: "face",
+		DToken: "dt", Duration: 258, PlayingTime: 60, IsDrag: 3, RT: "0.7",
+	}
+	q := videoLogQuery(p)
+	sign := "[158089650][416032688][1747151106100145]" +
+		"[96eee3e667ef2dfb1ce97032bbdb9c3e][60000][d_yHJ!$pdA~5][258000][0_258]"
+	sum := md5.Sum([]byte(sign))
+	if got, want := q.Get("enc"), hex.EncodeToString(sum[:]); got != want {
+		t.Fatalf("enc = %q, want %q", got, want)
+	}
+	for k, want := range map[string]string{
+		"dtype": "Video", "clipTime": "0_258", "playingTime": "60",
+		"duration": "258", "attDuration": "258", "attDurationEnc": "enc123",
+		"videoFaceCaptureEnc": "face", "rt": "0.7", "view": "pc",
+		"courseEngineInfo": "false", "isdrag": "3", "jobid": "1747151106100145",
+	} {
+		if got := q.Get(k); got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestVideoLogQueryAudioOmitsDurationFields(t *testing.T) {
+	q := videoLogQuery(VideoLogParams{
+		ClazzID: 1, CourseID: 2, UserID: "3", JobID: "j", ObjectID: "o",
+		Duration: 45, PlayingTime: 10, IsDrag: 3, DType: "Audio",
+	})
+	if got := q.Get("dtype"); got != "Audio" {
+		t.Fatalf("dtype = %q", got)
+	}
+	for _, k := range []string{"attDuration", "attDurationEnc", "videoFaceCaptureEnc"} {
+		if _, ok := q[k]; ok {
+			t.Fatalf("audio heartbeat must not carry %s", k)
+		}
+	}
+	if q.Get("enc") == "" {
+		t.Fatal("enc missing")
 	}
 }

@@ -858,7 +858,7 @@ var (
 	statVRe            = regexp.MustCompile(`var v\s*=\s*(\d+)`)
 	statExamRe         = regexp.MustCompile(`exam(Finish|Publish)Num\s*=\s*(\d+)`)
 	cardCountRe        = regexp.MustCompile(`id="cardcount"[^>]*value="(\d+)"`)
-	attRTRe            = regexp.MustCompile(`-rt_([1d])`)
+	attRTRe            = regexp.MustCompile(`-rt_(\d+(?:\.\d+)?|d)`)
 )
 
 // CourseSummary reads the task/resource totals and the course `enc` from the
@@ -1293,6 +1293,7 @@ type Attachment struct {
 	AttDuration         int            `json:"attDuration"`
 	AttDurationEnc      string         `json:"attDurationEnc"`
 	OtherInfo           string         `json:"otherInfo"`
+	MicroTopicID        string         `json:"microTopicId,omitempty"`
 	VideoFaceCaptureEnc string         `json:"videoFaceCaptureEnc"`
 	PlayTime            int64          `json:"playTime"` // milliseconds
 	IsPassed            *bool          `json:"isPassed"`
@@ -1347,6 +1348,18 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 			"clazzid":   {i64(clazzID)},
 			"chapterId": {i64(chapterID)},
 			"cpi":       {i64(cpi)},
+			// The study page sends these as well; without them some
+			// templates return an empty card shell.
+			"verificationcode": {""},
+			"mooc2":            {"1"},
+			"toComputer":       {"false"},
+			"microTopicId":     {"0"},
+			"editorPreview":    {"0"},
+			"isPreviewVideo":   {"false"},
+			"videoWidth":       {"0"},
+			"videoHeight":      {"0"},
+			"targetVideoJobId": {""},
+			"cardIndex":        {"0"},
 		},
 		studyURL,
 	)
@@ -1377,10 +1390,11 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 			"num":           {strconv.Itoa(num)},
 			"ut":            {"s"},
 			"cpi":           {i64(cpi)},
-			"v":             {"2025-0424-1038-3"},
+			"v":             {"2025-0424-1038-4"},
 			"mooc2":         {"1"},
 			"isMicroCourse": {"false"},
 			"editorPreview": {"0"},
+			"crossId":       {"0"},
 		}
 		_, page, err := c.getAJAX(mooc1+"/mooc-ans/knowledge/cards", params, studyURL)
 		if err != nil {
@@ -1428,6 +1442,7 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		AttDuration:         int(int64Of(m["attDuration"])),
 		AttDurationEnc:      strOf(m["attDurationEnc"]),
 		OtherInfo:           stripCourseID(strOf(m["otherInfo"])),
+		MicroTopicID:        strOf(m["microTopicId"]),
 		VideoFaceCaptureEnc: strOf(m["videoFaceCaptureEnc"]),
 		PlayTime:            int64Of(m["playTime"]),
 		Mid:                 strOf(m["mid"]),
@@ -1475,7 +1490,8 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 			if mm[1] == "d" {
 				a.RT = "0.9"
 			} else {
-				a.RT = "1"
+				// otherInfo carries the real rate, e.g. "-rt_0.7".
+				a.RT = mm[1]
 			}
 		}
 	}
@@ -1517,17 +1533,11 @@ func (c *Client) courseEnc(courseID, clazzID, cpi int64, ctx *StatContext) strin
 
 // MarkDocument completes a document task point. Unlike videos this is a single
 // request; the PDF/PPT itself is never downloaded.
-func (c *Client) MarkDocument(courseID, clazzID, chapterID int64, jobID, jtoken string) error {
+func (c *Client) MarkDocument(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) error {
 	if jobID == "" || jtoken == "" {
 		return errors.New("文档任务缺少 jobid 或 jtoken")
 	}
-	params := url.Values{
-		"jobid":       {jobID},
-		"knowledgeid": {i64(chapterID)},
-		"courseid":    {i64(courseID)},
-		"clazzid":     {i64(clazzID)},
-		"jtoken":      {jtoken},
-	}
+	params := documentJobParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID)
 	var out struct {
 		Status any    `json:"status"`
 		Msg    string `json:"msg"`
@@ -1542,6 +1552,23 @@ func (c *Client) MarkDocument(courseID, clazzID, chapterID int64, jobID, jtoken 
 		return errors.New("文档任务未确认完成")
 	}
 	return nil
+}
+
+func documentJobParams(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) url.Values {
+	if microTopicID == "" {
+		// documentJob.js leaves this undefined for normal documents.
+		microTopicID = "undefined"
+	}
+	return url.Values{
+		"jobid":            {jobID},
+		"knowledgeid":      {i64(chapterID)},
+		"courseid":         {i64(courseID)},
+		"clazzid":          {i64(clazzID)},
+		"jtoken":           {jtoken},
+		"checkMicroTopic":  {"true"},
+		"microTopicId":     {microTopicID},
+		"courseEngineInfo": {"false"},
+	}
 }
 
 // --------------------------------------------------------------- video logs
@@ -1621,15 +1648,31 @@ func (c *Client) SendVideoLog(p VideoLogParams) (*VideoLogResult, error) {
 	if p.AttDuration <= 0 {
 		p.AttDuration = p.Duration
 	}
+	params := videoLogQuery(p)
+	referer := videoRef
+	if params.Get("dtype") == "Audio" {
+		referer = audioRef
+	}
+	u := fmt.Sprintf("%s/mooc-ans/multimedia/log/a/%d/%s", mooc1, p.Cpi, url.PathEscape(p.DToken))
+	var out VideoLogResult
+	if err := c.getJSON(u, params, referer, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// videoLogQuery builds the heartbeat GET query exactly like the ananas player
+// (videojs-ext): `enc` is the md5 of
+// `[clazzId][userid][jobid][objectId][playingTimeMs][salt][durationMs][clipTime]`,
+// and the duration fields are only appended for videos.
+func videoLogQuery(p VideoLogParams) url.Values {
 	sign := fmt.Sprintf("[%d][%s][%s][%s][%d][d_yHJ!$pdA~5][%d][0_%d]",
 		p.ClazzID, p.UserID, p.JobID, p.ObjectID, p.PlayingTime*1000, p.Duration*1000, p.Duration)
 	sum := md5.Sum([]byte(sign))
-	enc := hex.EncodeToString(sum[:])
 	rt := p.RT
 	if rt == "" {
 		rt = "0.9"
 	}
-
 	params := url.Values{
 		"clazzId":          {i64(p.ClazzID)},
 		"playingTime":      {strconv.Itoa(p.PlayingTime)},
@@ -1642,31 +1685,24 @@ func (c *Client) SendVideoLog(p VideoLogParams) (*VideoLogResult, error) {
 		"userid":           {p.UserID},
 		"isdrag":           {strconv.Itoa(p.IsDrag)},
 		"view":             {"pc"},
-		"enc":              {enc},
+		"enc":              {hex.EncodeToString(sum[:])},
 		"rt":               {rt},
 		"_t":               {strconv.FormatInt(time.Now().UnixMilli(), 10)},
-		"attDuration":      {strconv.Itoa(p.AttDuration)},
-		"attDurationEnc":   {p.AttDurationEnc},
 		"courseEngineInfo": {"false"},
-	}
-	if p.VideoFaceCaptureEnc != "" {
-		params.Set("videoFaceCaptureEnc", p.VideoFaceCaptureEnc)
 	}
 	dtype := p.DType
 	if dtype == "" {
 		dtype = "Video"
 	}
 	params.Set("dtype", dtype)
-	referer := videoRef
-	if dtype == "Audio" {
-		referer = audioRef
+	if dtype != "Audio" {
+		params.Set("attDuration", strconv.Itoa(p.AttDuration))
+		params.Set("attDurationEnc", p.AttDurationEnc)
+		if p.VideoFaceCaptureEnc != "" {
+			params.Set("videoFaceCaptureEnc", p.VideoFaceCaptureEnc)
+		}
 	}
-	u := fmt.Sprintf("%s/mooc-ans/multimedia/log/a/%d/%s", mooc1, p.Cpi, url.PathEscape(p.DToken))
-	var out VideoLogResult
-	if err := c.getJSON(u, params, referer, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return params
 }
 
 // ------------------------------------------------------------------- helpers
