@@ -458,7 +458,7 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 				t.Type = "视频"
 			}
 			switch {
-			case t.Type == "视频" || t.Type == "文档":
+			case t.Type == "视频" || t.Type == "文档" || cx.IsHyperlinkTask(t.Type):
 				vids = append(vids, t)
 			case isWorkTask(t):
 				works = append(works, t)

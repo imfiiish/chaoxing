@@ -238,7 +238,7 @@ func TestNormalizeAttachmentMicroTopicID(t *testing.T) {
 }
 
 func TestDocumentJobParams(t *testing.T) {
-	p := documentJobParams(265300170, 158089650, 1190996981, "1792137406466244", "jt", "")
+	p := jobCompleteParams(265300170, 158089650, 1190996981, "1792137406466244", "jt", "")
 	if got := p.Get("microTopicId"); got != "undefined" {
 		t.Fatalf("microTopicId = %q, want the documentJob.js placeholder", got)
 	}
@@ -251,8 +251,26 @@ func TestDocumentJobParams(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", k, got, want)
 		}
 	}
-	if got := documentJobParams(1, 2, 3, "j", "t", "77").Get("microTopicId"); got != "77" {
+	if got := jobCompleteParams(1, 2, 3, "j", "t", "77").Get("microTopicId"); got != "77" {
 		t.Fatalf("microTopicId = %q, want passthrough", got)
+	}
+}
+
+func TestHyperlinkJobParams(t *testing.T) {
+	// The hyperlink module builds exactly the same query as documentJob.js.
+	p := jobCompleteParams(265770268, 156730494, 1207858073, "1758787909589891",
+		"4ef31843b9985cdb2dfb1bb80acda5bf", "")
+	if got := p.Get("jobid"); got != "1758787909589891" {
+		t.Fatalf("jobid = %q", got)
+	}
+	if got := p.Get("jtoken"); got != "4ef31843b9985cdb2dfb1bb80acda5bf" {
+		t.Fatalf("jtoken = %q", got)
+	}
+	if got := p.Get("checkMicroTopic"); got != "true" {
+		t.Fatalf("checkMicroTopic = %q", got)
+	}
+	if got := p.Get("courseEngineInfo"); got != "false" {
+		t.Fatalf("courseEngineInfo = %q", got)
 	}
 }
 

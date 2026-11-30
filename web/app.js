@@ -1046,10 +1046,10 @@ function renderDetail(summary) {
   const otherTotal = Number(summary.otherTotal) || 0;
   const otherFinished = Number(summary.otherFinished) || 0;
   const otherBox = otherTotal
-    ? `<div class="box"><b>${otherFinished}/${otherTotal}</b><span>本页音频 / 图书任务点</span></div>`
+    ? `<div class="box"><b>${otherFinished}/${otherTotal}</b><span>本页其他任务点（音频 / 图书等）</span></div>`
     : "";
   $("#detailSummary").innerHTML = `
-    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档任务点</span></div>
+    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档 / 超链接任务点</span></div>
     <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
     ${mediaBoxes}
@@ -1067,7 +1067,7 @@ function renderDetail(summary) {
     ? `<div class="msg">该课程已结束，超星通常会拒绝继续学习；下面的按钮已禁用。</div>`
     : "";
   if (!state.chapters.length) {
-    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 章节测验），或需要先登录/刷新。</div>`;
+    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 超链接 / 章节测验），或需要先登录/刷新。</div>`;
     return;
   }
   const workByJob = new Map();
@@ -1075,21 +1075,24 @@ function renderDetail(summary) {
   list.innerHTML = warningNotice + endedNotice + state.chapters.map((ch) => {
     const videos = (ch.videos || []).map((v) => {
       const isDoc = v.type === "文档";
+      const isLink = v.type === "超链接";
+      const oneShot = isDoc || isLink;
+      const kind = isLink ? "超链接" : "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
       const badge = v.finished
         ? '<span class="badge done">已完成</span>'
         : '<span class="badge pending">未完成</span>';
       const complete = v.completeTime && v.completeTime !== "-"
         ? ` · 完成于 ${v.completeTime}` : "";
-      const meta = (isDoc
-        ? (v.finished ? "文档任务点已完成" : "文档任务点待完成")
+      const meta = (oneShot
+        ? (v.finished ? `${kind}任务点已完成` : `${kind}任务点待完成`)
         : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看")) + complete;
       const action = v.finished
         ? `<button class="tiny ghost" disabled>已完成</button>`
         : ended
           ? `<button class="tiny ghost" disabled>已结束</button>`
           : `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`;
-      const barline = isDoc
+      const barline = oneShot
         ? `<div class="barline"><span>${v.finished ? "已完成" : "待完成"}</span></div>`
         : `<div class="barline">
           <div class="bar ${v.finished ? "good" : ""}"><i style="width:${prog}%"></i></div>
@@ -1155,7 +1158,7 @@ function renderDetail(summary) {
     }).join("");
     const allDone = ch.finished >= ch.total || !ch.total;
     const workSub = ch.workTotal ? ` · 测验 ${ch.workFinished}/${ch.workTotal}` : "";
-    const otherSub = ch.otherTotal ? ` · 音频/图书 ${ch.otherFinished}/${ch.otherTotal}` : "";
+    const otherSub = ch.otherTotal ? ` · 其他 ${ch.otherFinished}/${ch.otherTotal}` : "";
     return `<div class="chapter">
       <div class="chapter-head">
         <div>

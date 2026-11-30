@@ -146,6 +146,24 @@ func (j *Job) snapshot() JobSnapshot {
 // ErrJobConflict means another active job already covers the same videos.
 var ErrJobConflict = errors.New("已有任务正在处理这些视频")
 
+// IsHyperlinkTask reports whether a progress task type is a hyperlink point.
+// The progress API calls them 超链接; the attachment module is "hyperlink".
+func IsHyperlinkTask(typ string) bool {
+	switch typ {
+	case "超链接", "链接", "外链":
+		return true
+	}
+	return false
+}
+
+func isWatchableType(typ string) bool {
+	switch typ {
+	case "视频", "文档", "音频":
+		return true
+	}
+	return IsHyperlinkTask(typ)
+}
+
 // Manager owns every running watch job.
 const (
 	maxAccountConcurrency = 64
@@ -204,49 +222,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	if err != nil {
 		return nil, err
 	}
-	wanted := map[string]bool{}
-	for _, id := range opts.JobIDs {
-		wanted[id] = true
-	}
-	var videos []*VideoJob
-	for _, ch := range tasks {
-		if opts.ChapterID != 0 && ch.ID != opts.ChapterID {
-			continue
-		}
-		for _, t := range ch.Tasks {
-			typ := t.Type
-			if typ == "" {
-				typ = "视频"
-			}
-			if typ != "视频" && typ != "文档" && typ != "音频" {
-				continue
-			}
-			if len(wanted) > 0 && !wanted[t.JobID] {
-				continue
-			}
-			if len(wanted) == 0 && t.Finished {
-				continue
-			}
-			if t.JobID == "" {
-				continue
-			}
-			v := &VideoJob{
-				ChapterID:   ch.ID,
-				ChapterName: ch.CombineName,
-				Type:        typ,
-				Name:        t.Name,
-				JobID:       t.JobID,
-				WatchTime:   t.WatchTime,
-				Status:      "pending",
-			}
-			if t.Finished {
-				v.Status = "skipped"
-				v.Passed = true
-				v.Message = "已完成"
-			}
-			videos = append(videos, v)
-		}
-	}
+	videos := buildVideoJobs(tasks, opts)
 	if len(videos) == 0 {
 		return nil, errors.New("没有需要完成的任务点")
 	}
@@ -293,6 +269,55 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	return &snap, nil
 }
 
+// buildVideoJobs selects the task points a watch job will process. Hyperlinks
+// are single-request task points like documents.
+func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
+	wanted := map[string]bool{}
+	for _, id := range opts.JobIDs {
+		wanted[id] = true
+	}
+	var videos []*VideoJob
+	for _, ch := range tasks {
+		if opts.ChapterID != 0 && ch.ID != opts.ChapterID {
+			continue
+		}
+		for _, t := range ch.Tasks {
+			typ := t.Type
+			if typ == "" {
+				typ = "视频"
+			}
+			if !isWatchableType(typ) {
+				continue
+			}
+			if len(wanted) > 0 && !wanted[t.JobID] {
+				continue
+			}
+			if len(wanted) == 0 && t.Finished {
+				continue
+			}
+			if t.JobID == "" {
+				continue
+			}
+			v := &VideoJob{
+				ChapterID:   ch.ID,
+				ChapterName: ch.CombineName,
+				Type:        typ,
+				Name:        t.Name,
+				JobID:       t.JobID,
+				WatchTime:   t.WatchTime,
+				Status:      "pending",
+			}
+			if t.Finished {
+				v.Status = "skipped"
+				v.Passed = true
+				v.Message = "已完成"
+			}
+			videos = append(videos, v)
+		}
+	}
+	return videos
+}
+
 func runJob(ctx context.Context, c *Client, course Course, job *Job, interval time.Duration, concurrency int, sem chan struct{}) {
 	total := len(job.videos)
 	workers := concurrency
@@ -332,8 +357,11 @@ func runJob(ctx context.Context, c *Client, course Course, job *Job, interval ti
 				job.mu.Unlock()
 				job.log("[%d/%d] %s %s", i+1, total, v.Type, shortName(v.Name))
 				runOne := watchOne
-				if v.Type == "文档" {
+				switch {
+				case v.Type == "文档":
 					runOne = completeDocument
+				case IsHyperlinkTask(v.Type):
+					runOne = completeHyperlink
 				}
 				var passed bool
 				var err error
@@ -617,6 +645,56 @@ func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v
 	logf("  提交文档任务：%s", shortName(name))
 	if err := c.MarkDocument(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken, att.MicroTopicID); err != nil {
 		return false, fmt.Errorf("提交文档任务失败: %w", err)
+	}
+	return true, nil
+}
+
+// completeHyperlink completes a hyperlink task point. The link is never
+// fetched; the ananas module reports the click with one GET.
+func completeHyperlink(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return false, context.Canceled
+	}
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		if atts[i].JobID == v.JobID {
+			att = &atts[i]
+			break
+		}
+	}
+	if att == nil {
+		// A chapter can contain several links; only guess when there is
+		// exactly one, otherwise the wrong task point could be completed.
+		var links []*Attachment
+		for i := range atts {
+			if atts[i].Type == "hyperlink" || atts[i].Module == "hyperlink" {
+				links = append(links, &atts[i])
+			}
+		}
+		if len(links) == 1 {
+			att = links[0]
+		}
+	}
+	if att == nil {
+		return false, errors.New("未找到超链接资源（可能需要在学习页手动打开）")
+	}
+	if att.JToken == "" {
+		return false, errors.New("超链接缺少 jtoken（可能需要在学习页手动打开一次）")
+	}
+	name := att.Name
+	if name == "" {
+		name = v.Name
+	}
+	logf("  提交超链接任务：%s", shortName(name))
+	if err := c.MarkHyperlink(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken, att.MicroTopicID); err != nil {
+		return false, fmt.Errorf("提交超链接任务失败: %w", err)
 	}
 	return true, nil
 }

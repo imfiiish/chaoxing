@@ -33,14 +33,15 @@ const (
 	passport  = "https://passport2.chaoxing.com"
 	loginPage = passport + "/login?fid=&newversion=true&refer=https%3A%2F%2Fwww.chaoxing.com%2F"
 
-	moocAPI  = "https://mooc1-api.chaoxing.com"
-	mooc1    = "https://mooc1.chaoxing.com"
-	mooc2ans = "https://mooc2-ans.chaoxing.com"
-	stat     = "https://stat2-ans.chaoxing.com"
-	statAPI  = stat + "/stat2"
-	videoRef = mooc1 + "/ananas/modules/video/index.html?v=2026-1113-2201"
-	audioRef = mooc1 + "/ananas/modules/audio/index.html"
-	pdfRef   = mooc1 + "/ananas/modules/pdf/index.html"
+	moocAPI      = "https://mooc1-api.chaoxing.com"
+	mooc1        = "https://mooc1.chaoxing.com"
+	mooc2ans     = "https://mooc2-ans.chaoxing.com"
+	stat         = "https://stat2-ans.chaoxing.com"
+	statAPI      = stat + "/stat2"
+	videoRef     = mooc1 + "/ananas/modules/video/index.html?v=2026-1113-2201"
+	audioRef     = mooc1 + "/ananas/modules/audio/index.html"
+	pdfRef       = mooc1 + "/ananas/modules/pdf/index.html"
+	hyperlinkRef = mooc1 + "/ananas/modules/zt/hyperlink/index-pc.html?v=2026-1125-2028"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -1552,26 +1553,43 @@ func (c *Client) MarkDocument(courseID, clazzID, chapterID int64, jobID, jtoken,
 	if jobID == "" || jtoken == "" {
 		return errors.New("文档任务缺少 jobid 或 jtoken")
 	}
-	params := documentJobParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID)
+	params := jobCompleteParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID)
+	return c.markTaskPoint("/mooc-ans/job/document", pdfRef, "文档", params)
+}
+
+// MarkHyperlink completes a hyperlink task point. The link itself is never
+// opened: the ananas hyperlink module reports the click with a single GET to
+// job/hyperlink, exactly like a document task point.
+func (c *Client) MarkHyperlink(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) error {
+	if jobID == "" || jtoken == "" {
+		return errors.New("超链接任务缺少 jobid 或 jtoken")
+	}
+	params := jobCompleteParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID)
+	return c.markTaskPoint("/mooc-ans/job/hyperlink", hyperlinkRef, "超链接", params)
+}
+
+// markTaskPoint performs the GET that completes a document/hyperlink task
+// point. Both modules share the same parameters and response shape.
+func (c *Client) markTaskPoint(path, referer, label string, params url.Values) error {
 	var out struct {
 		Status any    `json:"status"`
 		Msg    string `json:"msg"`
 	}
-	if err := c.getJSON(mooc1+"/mooc-ans/job/document", params, pdfRef, &out); err != nil {
+	if err := c.getJSON(mooc1+path, params, referer, &out); err != nil {
 		return err
 	}
 	if !boolOf(out.Status) {
 		if out.Msg != "" {
 			return errors.New(out.Msg)
 		}
-		return errors.New("文档任务未确认完成")
+		return fmt.Errorf("%s任务未确认完成", label)
 	}
 	return nil
 }
 
-func documentJobParams(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) url.Values {
+func jobCompleteParams(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) url.Values {
 	if microTopicID == "" {
-		// documentJob.js leaves this undefined for normal documents.
+		// documentJob.js / the hyperlink module leave this undefined.
 		microTopicID = "undefined"
 	}
 	return url.Values{

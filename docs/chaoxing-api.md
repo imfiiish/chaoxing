@@ -52,6 +52,51 @@ Response:
 Only `status=true` means success; `msg` is suitable for logs. If the task is
 already complete, the server also returns `考核点已经完成`.
 
+## Hyperlink task points: job/hyperlink
+
+An outlink/external-link task point is completed by a single GET, like a
+document. The link itself is never fetched. The ananas module lives at
+`/ananas/modules/zt/hyperlink/index-pc.html`; its click handler calls:
+
+```
+GET https://mooc1.chaoxing.com/mooc-ans/job/hyperlink
+    ?jobid=&knowledgeid=&courseid=&clazzid=&jtoken=
+    &checkMicroTopic=true&microTopicId=<id|undefined>&courseEngineInfo=false
+```
+
+Same parameters and response as `job/document`:
+
+```json
+{ "msg": "添加考核点成功", "status": true }
+```
+
+Attachment (`mArg.attachments[]`):
+
+```json
+{
+  "type": "hyperlink",
+  "jobid": "1758787909589891",
+  "otherInfo": "nodeId_1207858073-cpi_590049189",
+  "jtoken": "4ef31843b9985cdb2dfb1bb80acda5bf",
+  "enc": "6504fc8d347f7c1253437df9449998cc",
+  "property": {
+    "module": "hyperlink",
+    "jobid": "1758787909589891",
+    "linkType": 1,
+    "href": "https://hxszjc.hxedu.com.cn/pheiwxpress/supportWxUrl?studyId=...",
+    "title": "常见消防安全类型",
+    "textValue": "常见消防安全类型",
+    "type": "text",
+    "target": "_blank"
+  }
+}
+```
+
+The progress API reports these as `type: "超链接"` with a normal `jobId`
+(no `work-` prefix, no `workRelationId`). The `templates` in
+`ueditor.parse.js` render `modules/zt/hyperlink/index-pc.html`, so
+`/ananas/modules/hyperlink/...` does **not** exist.
+
 ## Document metadata: ananas/status
 
 `/ananas/status/{objectid}` serves both videos and documents, but the response
@@ -378,6 +423,8 @@ result), so the only options are pacing and caching:
 | --- | --- |
 | Document attachment parsing (`jtoken` / `pageNum`) | `cx/client.go` `normalizeAttachment` |
 | Document task-point submission | `cx/client.go` `MarkDocument` |
+| Hyperlink task-point submission | `cx/client.go` `MarkHyperlink` |
+| Hyperlink task execution / job selection | `cx/watch.go` `completeHyperlink` / `buildVideoJobs` |
 | Document task execution | `cx/watch.go` `completeDocument` |
 | Course completion rate | `cx/client.go` `StuJobInfo` + `main.go` `handleAccountCourses` |
 | Task list pacing / cache / stale fallback | `cx/client.go` `taskPoints` / `TaskPointsCached` |

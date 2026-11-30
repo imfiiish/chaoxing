@@ -53,3 +53,61 @@ func TestClampConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestIsHyperlinkTask(t *testing.T) {
+	for _, typ := range []string{"超链接", "链接", "外链"} {
+		if !IsHyperlinkTask(typ) {
+			t.Fatalf("IsHyperlinkTask(%q) = false", typ)
+		}
+	}
+	for _, typ := range []string{"", "视频", "文档", "音频", "章节测验", "作业", "讨论"} {
+		if IsHyperlinkTask(typ) {
+			t.Fatalf("IsHyperlinkTask(%q) = true", typ)
+		}
+	}
+}
+
+func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
+	tasks := []ChapterTasks{
+		{ID: 1, CombineName: "ch1", Tasks: []VideoTask{
+			{Type: "视频", JobID: "v1"},
+			{Type: "文档", JobID: "d1"},
+			{Type: "音频", JobID: "a1"},
+			{Type: "超链接", JobID: "l1"},
+			{Type: "超链接", JobID: "l2", Finished: true},
+			{Type: "章节测验", JobID: "work-1", WorkRelationID: 5},
+			{Type: "讨论", JobID: "disc"},
+			{Type: "视频", JobID: "v2", Finished: true},
+		}},
+		{ID: 2, CombineName: "ch2", Tasks: []VideoTask{{Type: "超链接", JobID: "l3"}}},
+	}
+
+	ids := func(jobs []*VideoJob) []string {
+		out := make([]string, 0, len(jobs))
+		for _, j := range jobs {
+			out = append(out, j.JobID)
+		}
+		return out
+	}
+
+	jobs := buildVideoJobs(tasks, WatchOptions{})
+	if got := ids(jobs); len(got) != 5 || got[0] != "v1" || got[1] != "d1" ||
+		got[2] != "a1" || got[3] != "l1" || got[4] != "l3" {
+		t.Fatalf("jobs = %v", got)
+	}
+	if jobs[3].Type != "超链接" || jobs[3].ChapterID != 1 {
+		t.Fatalf("hyperlink job = %+v", jobs[3])
+	}
+
+	// Chapter filter keeps the hyperlink of that chapter only.
+	jobs = buildVideoJobs(tasks, WatchOptions{ChapterID: 2})
+	if got := ids(jobs); len(got) != 1 || got[0] != "l3" {
+		t.Fatalf("chapter jobs = %v", got)
+	}
+
+	// Explicitly requested finished links are kept as skipped.
+	jobs = buildVideoJobs(tasks, WatchOptions{JobIDs: []string{"l2"}})
+	if len(jobs) != 1 || jobs[0].JobID != "l2" || jobs[0].Status != "skipped" || !jobs[0].Passed {
+		t.Fatalf("wanted link = %+v", jobs)
+	}
+}
