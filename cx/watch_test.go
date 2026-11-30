@@ -42,3 +42,14 @@ func TestManagerRejectsOverlappingTargets(t *testing.T) {
 		t.Fatalf("retry after completion should be allowed: %v", err)
 	}
 }
+
+func TestClampConcurrency(t *testing.T) {
+	cases := map[int]int{
+		-3: 4, 0: 4, 1: 1, 2: 2, 4: 4, 8: 8, 16: 16, 32: 32, 64: 64, 65: 64, 1000: 64,
+	}
+	for in, want := range cases {
+		if got := clampConcurrency(in); got != want {
+			t.Fatalf("clampConcurrency(%d) = %d, want %d", in, got, want)
+		}
+	}
+}

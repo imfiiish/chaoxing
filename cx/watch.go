@@ -147,7 +147,22 @@ func (j *Job) snapshot() JobSnapshot {
 var ErrJobConflict = errors.New("已有任务正在处理这些视频")
 
 // Manager owns every running watch job.
-const maxAccountConcurrency = 8
+const (
+	maxAccountConcurrency = 64
+	defaultConcurrency    = 4
+)
+
+// clampConcurrency bounds the per-job worker count. The UI offers
+// 1/2/4/8/16/32/64; API callers get the same limits.
+func clampConcurrency(n int) int {
+	if n <= 0 {
+		return defaultConcurrency
+	}
+	if n > maxAccountConcurrency {
+		return maxAccountConcurrency
+	}
+	return n
+}
 
 type Manager struct {
 	ownerID string
@@ -173,7 +188,7 @@ type WatchOptions struct {
 	ChapterID   int64    // 0 = all chapters
 	JobIDs      []string // empty = all unfinished videos
 	Interval    time.Duration
-	Concurrency int // videos watched in parallel, default 3
+	Concurrency int // videos watched in parallel, default 4
 }
 
 // Start creates and launches a background job.
@@ -184,12 +199,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	if opts.Interval < 5*time.Second {
 		opts.Interval = 5 * time.Second
 	}
-	if opts.Concurrency <= 0 {
-		opts.Concurrency = 3
-	}
-	if opts.Concurrency > maxAccountConcurrency {
-		opts.Concurrency = maxAccountConcurrency
-	}
+	opts.Concurrency = clampConcurrency(opts.Concurrency)
 	tasks, err := c.TaskPoints(course.CourseID, course.ClazzID, course.Cpi)
 	if err != nil {
 		return nil, err

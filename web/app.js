@@ -600,11 +600,13 @@ function tasksShell() {
     <div class="drawer-tools">
       <label class="inline">并发
         <select id="concurrency">
+          <option value="1">1 个任务</option>
           <option value="2">2 个任务</option>
-          <option value="3" selected>3 个任务</option>
-          <option value="4">4 个任务</option>
-          <option value="5">5 个任务</option>
-          <option value="6">6 个任务</option>
+          <option value="4" selected>4 个任务</option>
+          <option value="8">8 个任务</option>
+          <option value="16">16 个任务</option>
+          <option value="32">32 个任务</option>
+          <option value="64">64 个任务</option>
         </select>
       </label>
       <label class="inline">视频心跳间隔
@@ -631,7 +633,7 @@ function bindTasksShell() {
     const c = state.course;
     if (!c) return;
     const batch = $("#allAccounts").checked;
-    const n = Number($("#concurrency").value) || 3;
+    const n = Number($("#concurrency").value) || 4;
     const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
     if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点（视频 + 文档）？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，长视频会跑较久。\n并发越高越容易被风控。`)) return;
     startJob({ chapterId: 0, jobIds: [], batch });
@@ -1402,13 +1404,13 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
     return;
   }
   if (batch && ids.length > 1) {
-    const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 3} 个任务/账号。继续？`);
+    const ok = confirm(`将在 ${ids.length} 个账号上同时开始：\n${accountLabel(state.accountId)} 的《${c.courseName || c.name}》\n\n并发 ${Number($("#concurrency").value) || 4} 个任务/账号。继续？`);
     if (!ok) return;
   }
   state.starting = true;
   try {
     const interval = Number($("#interval").value) || 60;
-    const concurrency = Number($("#concurrency").value) || 3;
+    const concurrency = Number($("#concurrency").value) || 4;
     const body = {
       courseId: c.courseId,
       clazzId: c.clazzId,
