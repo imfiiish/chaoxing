@@ -35,6 +35,7 @@ type WorkQuestion struct {
 	Answer        string       `json:"answer,omitempty"`
 	Correct       *bool        `json:"correct,omitempty"`
 	Score         float64      `json:"score,omitempty"`
+	FullScore     float64      `json:"fullScore,omitempty"`
 	CorrectAnswer string       `json:"correctAnswer,omitempty"`
 	Obfuscated    bool         `json:"obfuscated,omitempty"`
 }

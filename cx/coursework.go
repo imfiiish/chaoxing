@@ -7,6 +7,7 @@ import (
 	"html"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +45,7 @@ type CourseWorkPage struct {
 	Status        string         `json:"status,omitempty"`
 	QuestionCount int            `json:"questionCount"`
 	FullScore     float64        `json:"fullScore"`
+	Score         float64        `json:"score,omitempty"`
 	Questions     []WorkQuestion `json:"questions"`
 	ReadOnly      bool           `json:"readOnly"`
 	FontURL       string         `json:"fontUrl,omitempty"`
@@ -67,6 +69,19 @@ var (
 	courseOptionRe    = regexp.MustCompile(`(?is)<span\b[^>]*\bdata="[^"]*"[^>]*>\s*[A-Z]?\s*</span>`)
 	courseOptTextRe   = regexp.MustCompile(`(?is)<div[^>]*\bid="([A-Z])"[^>]*>(.*?)</div>`)
 	courseTotalRe     = regexp.MustCompile(`(?is)<b[^>]*>\s*(\d+)\s*/\s*(\d+)\s*</b>`)
+	courseReviewURLRe = regexp.MustCompile(`(?i)(?:/mooc-ans)?/work/phone/selectWorkQuestionYiPiYue\?[^"'\s<>]+`)
+	courseReviewQRe   = regexp.MustCompile(`(?is)<div[^>]*\bid="questionBlock(\d+)"[^>]*>`)
+	courseReviewMeta  = regexp.MustCompile(`(?is)\(([^，,()]*)[，,]\s*([0-9.]+)\s*分\)`)
+	courseReviewStem  = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*\bqtContent\b[^"]*"[^>]*>(.*?)</div>`)
+	courseReviewOptD  = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*\bqtDetail\b[^"]*"[^>]*>(.*?)</div>`)
+	courseReviewOptP  = regexp.MustCompile(`(?is)<p[^>]*class="[^"]*\bqtDetail\b[^"]*"[^>]*>(.*?)</p>`)
+	courseReviewRight = regexp.MustCompile(`(?is)class="[^"]*\brightAnswerContent\b[^"]*"[^>]*>(.*?)</span>`)
+	courseReviewMine  = regexp.MustCompile(`(?is)class="[^"]*\bstuAnswerContent\b[^"]*"[^>]*>(.*?)</span>`)
+	courseReviewAward = regexp.MustCompile(`(?is)得\s*<span[^>]*\bfont40\b[^>]*>\s*([0-9.]+)\s*</span>\s*分`)
+	courseReviewScore = regexp.MustCompile(`(?is)<h2[^>]*class="[^"]*\bnumberH2\b[^"]*"[^>]*>.*?<span>\s*([0-9.]+)\s*</span>`)
+	courseReviewTimes = regexp.MustCompile(`(?is)id="times"[^>]*value="([0-9]*)"`)
+	courseReviewLabel = regexp.MustCompile(`^([A-Z])[.、．]\s*(.*)$`)
+	courseReviewNum   = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*stemDiv[^"]*"[^>]*>\s*(\d+)\.`)
 	courseAnswerKeyRe = regexp.MustCompile(`^answers?(\d+)$`)
 	courseHeadRe      = regexp.MustCompile(`^(\d+)\.\s*(\S+)$`)
 )
@@ -184,6 +199,19 @@ func (c *Client) fetchCourseWork(courseID, clazzID, cpi int64, wrID int64) (*Cou
 	if notice := courseWorkNotice(string(intro)); notice != "" {
 		return nil, fmt.Errorf("该作业当前不可作答（%s）", notice)
 	}
+	title := stripWorkText(workMeta(string(intro), courseWorkTitleRe))
+	if title == "" {
+		// The submitted intro page no longer shows the assignment name.
+		title = c.courseWorkTitle(courseID, clazzID, cpi, wrID)
+	}
+	// A submitted assignment has no paper to answer any more: the intro page
+	// switches to the report entry (status=4). Read the graded report instead.
+	if reviewURL := html.UnescapeString(courseReviewURLRe.FindString(string(intro))); reviewURL != "" {
+		if !strings.HasPrefix(reviewURL, "/mooc-ans/") {
+			reviewURL = "/mooc-ans" + reviewURL
+		}
+		return c.fetchCourseWorkReview(courseID, clazzID, cpi, wrID, title, mooc1+reviewURL, introURL)
+	}
 	enc := ""
 	if m := courseWorkEncRe.FindStringSubmatch(string(intro)); len(m) > 1 {
 		enc = m[1]
@@ -191,7 +219,6 @@ func (c *Client) fetchCourseWork(courseID, clazzID, cpi int64, wrID int64) (*Cou
 	if enc == "" {
 		return nil, errors.New("未找到作业入口参数（该作业可能已提交或已被关闭）")
 	}
-	title := stripWorkText(workMeta(string(intro), courseWorkTitleRe))
 	count := 0
 	if m := courseWorkCountRe.FindStringSubmatch(string(intro)); len(m) > 1 {
 		count, _ = strconv.Atoi(m[1])
@@ -408,6 +435,179 @@ func (c *Client) invalidateCourseWork(courseID, clazzID int64) {
 	}
 	c.cache.invalidate(fmt.Sprintf("course-work:%d:%d:", courseID, clazzID))
 	c.cache.invalidate(fmt.Sprintf("course-work-tokens:%d:%d:", courseID, clazzID))
+}
+
+// courseWorkTitle looks the assignment name up in the cached works list.
+func (c *Client) courseWorkTitle(courseID, clazzID, cpi, wrID int64) string {
+	data, err := c.Works(courseID, clazzID, cpi)
+	if err != nil {
+		return ""
+	}
+	items, _ := data["items"].([]map[string]any)
+	for _, item := range items {
+		if strOf(item["id"]) == i64(wrID) {
+			return stripWorkText(strOf(item["title"]))
+		}
+	}
+	return ""
+}
+
+// fetchCourseWorkReview loads a submitted assignment: the report page carries
+// the attempt number and the total score, the detail page renders every
+// question with the correct answer, the student's answer and the awarded score.
+func (c *Client) fetchCourseWorkReview(courseID, clazzID, cpi, wrID int64, title, reviewURL, referer string) (*CourseWorkPage, error) {
+	report, reportURL, err := c.courseWorkFreshGet(reviewURL, referer)
+	if err != nil {
+		return nil, err
+	}
+	times := "0"
+	if m := courseReviewTimes.FindStringSubmatch(string(report)); len(m) > 1 && m[1] != "" {
+		times = m[1]
+	}
+	page := &CourseWorkPage{WrID: wrID, Title: title, ReadOnly: true, Status: "已完成"}
+	if page.Title == "" {
+		page.Title = "作业报告"
+	}
+	if m := courseReviewScore.FindStringSubmatch(string(report)); len(m) > 1 {
+		page.Score, _ = strconv.ParseFloat(m[1], 64)
+	}
+	base, perr := url.Parse(reviewURL)
+	if perr != nil {
+		return nil, perr
+	}
+	q := base.Query()
+	if q.Get("workAnswerId") == "" || q.Get("workId") == "" {
+		return nil, errors.New("作业报告缺少答题记录参数")
+	}
+	detail := url.Values{
+		"courseId":     {q.Get("courseId")},
+		"classId":      {q.Get("classId")},
+		"workAnswerId": {q.Get("workAnswerId")},
+		"workId":       {q.Get("workId")},
+		"mooc":         {""},
+		"ut":           {"s"},
+		"isReport":     {"false"},
+		"times":        {times},
+	}
+	detailURL := mooc1 + "/mooc-ans/work/phone/selectWorkQuestionYiPiYue?" + detail.Encode()
+	body, _, err := c.courseWorkFreshGet(detailURL, reportURL)
+	if err != nil {
+		return nil, err
+	}
+	page.Questions = parseCourseWorkReview(body)
+	if len(page.Questions) == 0 {
+		return nil, errors.New("作业已完成，但没有解析到题目详情")
+	}
+	page.QuestionCount = len(page.Questions)
+	for _, item := range page.Questions {
+		page.FullScore += item.FullScore
+	}
+	return page, nil
+}
+
+// courseWorkFreshGet performs a GET in a throwaway session, like the question
+// pages: the phone module keys progress on the server session.
+func (c *Client) courseWorkFreshGet(u, referer string) ([]byte, string, error) {
+	session, err := c.courseWorkSession()
+	if err != nil {
+		return nil, "", err
+	}
+	return session.courseWorkGet(u, referer)
+}
+
+// parseCourseWorkReview parses the graded report page: one singleQuesId block
+// per question with the stem, options, correct answer and the student's answer.
+func parseCourseWorkReview(body []byte) []WorkQuestion {
+	s := string(body)
+	blocks := courseReviewQRe.FindAllStringSubmatchIndex(s, -1)
+	var out []WorkQuestion
+	for i, m := range blocks {
+		start := m[0]
+		end := len(s)
+		if i+1 < len(blocks) {
+			end = blocks[i+1][0]
+		}
+		block := s[start:end]
+		q := WorkQuestion{ID: s[m[2]:m[3]], Type: -1}
+		if a := workAttrs(block[:strings.Index(block, ">")+1]); a["qtype"] != "" {
+			q.Type = atoiDefault(a["qtype"], -1)
+		}
+		if m2 := courseReviewMeta.FindStringSubmatch(block); len(m2) > 2 {
+			q.TypeName = strings.TrimSpace(m2[1])
+			q.FullScore, _ = strconv.ParseFloat(m2[2], 64)
+		}
+		if q.TypeName == "" {
+			q.TypeName = workTypeName(q.Type)
+		}
+		if m2 := courseReviewStem.FindStringSubmatch(block); len(m2) > 1 {
+			q.Title = stripWorkText(m2[1])
+		}
+		if q.Title == "" {
+			continue
+		}
+		// Numbers appear as "7." right before the type label inside stemDiv.
+		if m2 := courseReviewNum.FindStringSubmatch(block); len(m2) > 1 {
+			q.Number, _ = strconv.Atoi(m2[1])
+		}
+		q.Options = parseCourseWorkReviewOptions(block)
+		if m2 := courseReviewRight.FindStringSubmatch(block); len(m2) > 1 {
+			q.CorrectAnswer = stripWorkText(m2[1])
+		}
+		if m2 := courseReviewMine.FindStringSubmatch(block); len(m2) > 1 {
+			q.Answer = stripWorkText(m2[1])
+		}
+		if m2 := courseReviewAward.FindStringSubmatch(block); len(m2) > 1 {
+			q.Score, _ = strconv.ParseFloat(m2[1], 64)
+		}
+		if q.Answer != "" && q.CorrectAnswer != "" {
+			// Choice answers are letter sets (order-insensitive); judgement
+			// answers are words (对/错) and must be compared as text.
+			var ok bool
+			if mine, right := normalizeLetters(q.Answer), normalizeLetters(q.CorrectAnswer); mine != "" || right != "" {
+				ok = mine == right
+			} else {
+				ok = strings.TrimSpace(q.Answer) == strings.TrimSpace(q.CorrectAnswer)
+			}
+			q.Correct = &ok
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+func parseCourseWorkReviewOptions(block string) []WorkOption {
+	var raws []string
+	for _, m := range courseReviewOptD.FindAllStringSubmatch(block, -1) {
+		raws = append(raws, m[1])
+	}
+	if len(raws) == 0 {
+		for _, m := range courseReviewOptP.FindAllStringSubmatch(block, -1) {
+			raws = append(raws, m[1])
+		}
+	}
+	var out []WorkOption
+	for _, raw := range raws {
+		text := stripWorkText(raw)
+		label, body := "", text
+		if m := courseReviewLabel.FindStringSubmatch(text); len(m) > 2 {
+			label, body = m[1], strings.TrimSpace(m[2])
+		}
+		out = append(out, WorkOption{Value: label, Label: label, Text: body})
+	}
+	return out
+}
+
+// normalizeLetters upper-cases a choice answer and keeps only A-Z, so "a c"
+// and "CA" compare as "AC".
+func normalizeLetters(s string) string {
+	var out []rune
+	for _, r := range strings.ToUpper(s) {
+		if r >= 'A' && r <= 'Z' {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return string(out)
 }
 
 // courseWorkSession builds a throwaway client that shares the login cookies but

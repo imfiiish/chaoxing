@@ -1668,6 +1668,7 @@ function renderWork(page) {
   if (page.status) meta.push(page.status);
   if (page.questionCount) meta.push(`${page.questionCount} 题`);
   if (page.fullScore) meta.push(`满分 ${page.fullScore}`);
+  if (page.score) meta.push(`得分 ${page.score}`);
   if (page.fontDecoded) meta.push("已解码反爬字体");
   $("#workMeta").textContent = meta.join(" · ");
 

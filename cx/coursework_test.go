@@ -1,6 +1,9 @@
 package cx
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The phone work module renders one question per page. These fixtures mirror
 // the markup of a single-choice, multiple-choice and judgement page.
@@ -252,5 +255,131 @@ func TestParseCourseWorkDraftAnswers(t *testing.T) {
 	}
 	if q.Options[0].Text != "对" {
 		t.Fatalf("judge option text = %q, want 对", q.Options[0].Text)
+	}
+}
+
+// Graded report pages ("作业报告" -> 查看详情) list every question in one page
+// with the correct answer, the student's answer and the awarded score.
+const courseWorkReviewPage = `<html><body>
+<div class="swiper-slide">
+  <div class="slideHeight ans-cc fontLabel singleQuesId" id="questionBlock216131411" data="216131411"
+       questionid="a53cae2a" questiontypeid="0" relationtype="0" relationid="58486893" qType="0">
+    <div class="padlr30 whiteBg">
+      <div class="stemDiv">
+        1.<span class="stemGray">(单选题，10  分)</span>
+        <div class="Picdiv workTextWrap qtContent"> <p>国家安全是( )的根基。</p></div>
+      </div>
+      <div class="optionDiv">
+        <div class="optionCon"><span class="wrIcon"></span><div class="ptag workTextWrap qtDetail">A.<p>社会稳定</p> </div></div>
+        <div class="optionCon"><span class="wrIcon"><img src="//mooc1.chaoxing.com/mooc-ans/images/work/phone/right_v1.png"/></span><div class="ptag workTextWrap qtDetail">B.<p>民族复兴</p> </div></div>
+      </div>
+    </div>
+    <div class="grayDiv">教师批阅</div>
+    <div class="answerDiv noBg">
+      <div class="answerPtit">
+        <span role="option">正确答案<span aria-label=","></span><span class="greenColor rightAnswerContent">B</span></span>
+        <span role="option">我的答案：<span class="greenColor stuAnswerContent">B</span></span>
+        <span role="option">得<span class="font40"> 10 </span>分</span>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="swiper-slide">
+  <div class="slideHeight ans-cc fontLabel singleQuesId" id="questionBlock216131416" data="216131416"
+       questionid="b1" questiontypeid="0" relationtype="0" relationid="58486893" qType="1">
+    <div class="padlr30 whiteBg">
+      <div class="stemDiv">
+        6.<span class="stemGray">(多选题， 10  分)</span>
+        <div class="Picdiv workTextWrap qtContent"><p>总体国家安全观的基本特征有( )。</p></div>
+      </div>
+      <div class="optionDiv">
+        <div class="optionCon"><div class="ptag workTextWrap qtDetail">A.<p>全面性</p> </div></div>
+        <div class="optionCon"><div class="ptag workTextWrap qtDetail">B.<p>系统性</p> </div></div>
+      </div>
+    </div>
+    <div class="answerDiv noBg">
+      <div class="answerPtit">
+        <span class="greenColor rightAnswerContent">AB</span>
+        <span class="greenColor stuAnswerContent" >AB</span>
+        <span role="option">，得<span class="font40"> 10 </span>分</span>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="swiper-slide">
+  <div class="slideHeight ans-cc fontLabel singleQuesId" id="questionBlock216131420" data="216131420"
+       questionid="c1" questiontypeid="0" relationtype="0" relationid="58486893" qType="3">
+    <div class="padlr30 whiteBg">
+      <div class="stemDiv">
+        10.<span class="stemGray">(判断题， 10  分)</span>
+        <div class="Picdiv workTextWrap qtContent"> <p>国家安全是指一个国家没有外部威胁的状态。( )</p></div>
+      </div>
+      <div class="optionDiv">
+        <div class="optionCon"><span class="wrIcon"></span><p class="qtDetail">A. 对</p></div>
+        <div class="optionCon"><span class="wrIcon"><img src="right_v1.png"/></span><p class="qtDetail">B. 错</p></div>
+      </div>
+    </div>
+    <div class="answerDiv noBg">
+      <div class="answerPtit">
+        <span class="greenColor rightAnswerContent">错</span>
+        <span class="greenColor stuAnswerContent">对</span>
+        <span role="option">得<span class="font40"> 0 </span>分</span>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>`
+
+func TestParseCourseWorkReview(t *testing.T) {
+	qs := parseCourseWorkReview([]byte(courseWorkReviewPage))
+	if len(qs) != 3 {
+		t.Fatalf("parsed %d questions, want 3", len(qs))
+	}
+	q := qs[0]
+	if q.ID != "216131411" || q.Number != 1 || q.Type != 0 || q.TypeName != "单选题" {
+		t.Fatalf("bad meta: %+v", q)
+	}
+	if q.Title != "国家安全是( )的根基。" {
+		t.Fatalf("bad stem: %q", q.Title)
+	}
+	if q.Answer != "B" || q.CorrectAnswer != "B" || q.Correct == nil || !*q.Correct {
+		t.Fatalf("bad answers: %+v", q)
+	}
+	if q.FullScore != 10 || q.Score != 10 {
+		t.Fatalf("bad scores: full=%v got=%v", q.FullScore, q.Score)
+	}
+	if len(q.Options) != 2 || q.Options[1].Label != "B" || q.Options[1].Text != "民族复兴" {
+		t.Fatalf("bad options: %+v", q.Options)
+	}
+
+	multi := qs[1]
+	if multi.Type != 1 || multi.Number != 6 || multi.Answer != "AB" || !*multi.Correct {
+		t.Fatalf("bad multi: %+v", multi)
+	}
+
+	judge := qs[2]
+	if judge.Type != 3 || judge.Answer != "对" || judge.CorrectAnswer != "错" {
+		t.Fatalf("bad judge answers: %+v", judge)
+	}
+	if judge.Correct == nil || *judge.Correct {
+		t.Fatalf("wrong answer must not be marked correct")
+	}
+	if len(judge.Options) != 2 || judge.Options[0].Text != "对" || judge.Options[0].Label != "A" {
+		t.Fatalf("bad judge options: %+v", judge.Options)
+	}
+	if judge.Score != 0 {
+		t.Fatalf("judge score = %v, want 0", judge.Score)
+	}
+}
+
+func TestCourseWorkReviewURL(t *testing.T) {
+	intro := `var url = location.origin + _CP_ + '/work/phone/selectWorkQuestionYiPiYue?courseId=1&workAnswerId=2&workId=3&status=4&classId=4&ut=s';`
+	m := courseReviewURLRe.FindString(intro)
+	if m == "" || m[:len("/work/phone/")] != "/work/phone/" {
+		t.Fatalf("bad review url match: %q", m)
+	}
+	intro2 := `_HOST_CP2_ + "/mooc-ans/work/phone/selectWorkQuestionYiPiYue?courseId=1&amp;workId=3"`
+	if m := courseReviewURLRe.FindString(intro2); !strings.HasPrefix(m, "/mooc-ans/work/phone/selectWorkQuestionYiPiYue?courseId=1") {
+		t.Fatalf("bad absolute review url: %q", m)
 	}
 }

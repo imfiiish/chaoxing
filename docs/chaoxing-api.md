@@ -565,8 +565,26 @@ POST /mooc-ans/work/phone/doNormalHomeWorkSubmit?tempSave=true|false
 - Reading a never-opened assignment creates an empty attempt: the works list
   flips from `status=8` (未查看) to `status=6` (已保存). Reading does not write
   answers; only the submit path does.
-- Submitted/closed assignments have no `doHomeWork?...&enc=` in the intro page
-  (the button becomes 查看/已截止), which is how the client detects read-only.
+- A submitted assignment keeps the intro page but swaps the button for 查看详情
+  and `look()` points at the report:
+
+```
+GET /mooc-ans/work/phone/selectWorkQuestionYiPiYue?courseId=&workAnswerId=&workId=<wrId>&knowledgeId=0&status=4&classId=&mooc=1&ut=s
+     -> "作业报告": score, hidden times=<attempt index>, answer-card numbers
+GET /mooc-ans/work/phone/selectWorkQuestionYiPiYue?courseId=&classId=&workAnswerId=&workId=&mooc=&ut=s&isReport=false&times=<times>
+     -> "作业详情": every question in one page
+```
+
+  Each question is a
+  `<div class="slideHeight ... singleQuesId" id="questionBlock{qid}" qType="0">`
+  block with `<div class="stemDiv">{n}.<span class="stemGray">(单选题，10 分)</span>`
+  + `qtContent`, options in `div.qtDetail` (or `p.qtDetail` for 判断题) and an
+  `answerDiv` carrying `rightAnswerContent`, `stuAnswerContent` and
+  `得<span class="font40"> N </span>分`. There is no `submitTest` form, so a
+  missing form on the paper page means "submitted - read the report instead".
+- A redoable attempt uses `doHomeWork?...&status=1&workAnswerId=` (the redo
+  entry) and answers "不允许重做" when no attempts are left; the report path is
+  preferred so the console never re-submits a graded assignment.
 
 ## Implementation map
 
