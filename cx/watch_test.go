@@ -60,14 +60,25 @@ func TestIsHyperlinkTask(t *testing.T) {
 			t.Fatalf("IsHyperlinkTask(%q) = false", typ)
 		}
 	}
-	for _, typ := range []string{"", "视频", "文档", "音频", "章节测验", "作业", "讨论"} {
+	for _, typ := range []string{"", "视频", "文档", "音频", "阅读", "章节测验", "作业", "讨论"} {
 		if IsHyperlinkTask(typ) {
 			t.Fatalf("IsHyperlinkTask(%q) = true", typ)
 		}
 	}
 }
 
-func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
+func TestIsReadTask(t *testing.T) {
+	if !IsReadTask("阅读") {
+		t.Fatal("IsReadTask(阅读) = false")
+	}
+	for _, typ := range []string{"", "图书", "视频", "文档", "超链接", "章节测验"} {
+		if IsReadTask(typ) {
+			t.Fatalf("IsReadTask(%q) = true", typ)
+		}
+	}
+}
+
+func TestBuildVideoJobsIncludesOneShotTasks(t *testing.T) {
 	tasks := []ChapterTasks{
 		{ID: 1, CombineName: "ch1", Tasks: []VideoTask{
 			{Type: "视频", JobID: "v1"},
@@ -75,6 +86,8 @@ func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
 			{Type: "音频", JobID: "a1"},
 			{Type: "超链接", JobID: "l1"},
 			{Type: "超链接", JobID: "l2", Finished: true},
+			{Type: "阅读", JobID: "r1"},
+			{Type: "阅读", JobID: "r2", Finished: true},
 			{Type: "章节测验", JobID: "work-1", WorkRelationID: 5},
 			{Type: "讨论", JobID: "disc"},
 			{Type: "视频", JobID: "v2", Finished: true},
@@ -91,12 +104,15 @@ func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
 	}
 
 	jobs := buildVideoJobs(tasks, WatchOptions{})
-	if got := ids(jobs); len(got) != 5 || got[0] != "v1" || got[1] != "d1" ||
-		got[2] != "a1" || got[3] != "l1" || got[4] != "l3" {
+	if got := ids(jobs); len(got) != 6 || got[0] != "v1" || got[1] != "d1" ||
+		got[2] != "a1" || got[3] != "l1" || got[4] != "r1" || got[5] != "l3" {
 		t.Fatalf("jobs = %v", got)
 	}
 	if jobs[3].Type != "超链接" || jobs[3].ChapterID != 1 {
 		t.Fatalf("hyperlink job = %+v", jobs[3])
+	}
+	if jobs[4].Type != "阅读" || jobs[4].ChapterID != 1 {
+		t.Fatalf("read job = %+v", jobs[4])
 	}
 
 	// Chapter filter keeps the hyperlink of that chapter only.
@@ -105,10 +121,22 @@ func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
 		t.Fatalf("chapter jobs = %v", got)
 	}
 
-	// Explicitly requested finished links are kept as skipped.
-	jobs = buildVideoJobs(tasks, WatchOptions{JobIDs: []string{"l2"}})
-	if len(jobs) != 1 || jobs[0].JobID != "l2" || jobs[0].Status != "skipped" || !jobs[0].Passed {
-		t.Fatalf("wanted link = %+v", jobs)
+	// Explicitly requested finished links / reading points are kept as skipped.
+	for _, id := range []string{"l2", "r2"} {
+		jobs = buildVideoJobs(tasks, WatchOptions{JobIDs: []string{id}})
+		if len(jobs) != 1 || jobs[0].JobID != id || jobs[0].Status != "skipped" || !jobs[0].Passed {
+			t.Fatalf("wanted finished task %s = %+v", id, jobs)
+		}
+	}
+}
+
+func TestReadTimeJobRequiresReadTask(t *testing.T) {
+	m := NewManager("account")
+	if _, err := m.Start(nil, Course{}, WatchOptions{ReadMinutes: 10}); err == nil {
+		t.Fatal("read-time job without chapter/job id should be rejected")
+	}
+	if _, err := m.Start(nil, Course{}, WatchOptions{ReadMinutes: 10, ChapterID: 1}); err == nil {
+		t.Fatal("read-time job without job id should be rejected")
 	}
 }
 

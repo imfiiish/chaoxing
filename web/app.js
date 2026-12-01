@@ -1388,6 +1388,9 @@ function renderDetail(summary) {
   const readWatched = Number(cs.readWatchedMinutes) || 0;
   const readRequired = Number(cs.readRequiredMinutes) || 0;
   const readOver = Number(cs.readOverPercent) || 0;
+  const readTask = (state.chapters || []).flatMap((ch) =>
+    (ch.videos || []).filter((v) => v.type === "阅读").map((v) => ({chapterId: ch.id, jobId: v.jobId}))
+  )[0];
   const mediaBoxes = (videoTotal || readRequired)
     ? `<div class="box"><b>${videoWatched}/${videoTotal}</b><span>音视频累计观看（分钟）· 超过全班 ${videoOver}%</span></div>
        <div class="box"><b>${readWatched}/${readRequired}</b><span>阅读累计（分钟）· 超过全班 ${readOver}%</span></div>`
@@ -1410,7 +1413,7 @@ function renderDetail(summary) {
     ? `<div class="box"><b>${otherFinished}/${otherTotal}</b><span>本页其他任务点（音频 / 图书等）</span></div>`
     : "";
   $("#detailSummary").innerHTML = `
-    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档 / 超链接任务点</span></div>
+    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档 / 超链接 / 阅读任务点</span></div>
     <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
     ${mediaBoxes}
@@ -1427,18 +1430,26 @@ function renderDetail(summary) {
   const endedNotice = ended
     ? `<div class="msg">该课程已结束，超星通常会拒绝继续学习；下面的按钮已禁用。</div>`
     : "";
+  const readTimeNotice = readTask && readRequired > readWatched && !ended
+    ? `<div class="msg" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        阅读累计还差 ${Math.ceil(readRequired - readWatched)} 分钟。任务点完成不会自动累计阅读时长，
+        <button class="tiny primary" data-readtime="${esc(readTask.jobId)}" data-chapter="${readTask.chapterId}">补阅读时长</button>
+        <span class="muted">（由阅读页上报，超星次日更新）</span>
+      </div>`
+    : "";
   if (!state.chapters.length) {
-    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 超链接 / 章节测验），或需要先登录/刷新。</div>`;
+    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 超链接 / 阅读 / 章节测验），或需要先登录/刷新。</div>`;
     return;
   }
   const workByJob = new Map();
   state.workByJob = workByJob;
-  list.innerHTML = warningNotice + endedNotice + state.chapters.map((ch) => {
+  list.innerHTML = warningNotice + endedNotice + readTimeNotice + state.chapters.map((ch) => {
     const videos = (ch.videos || []).map((v) => {
       const isDoc = v.type === "文档";
       const isLink = v.type === "超链接";
-      const oneShot = isDoc || isLink;
-      const kind = isLink ? "超链接" : "文档";
+      const isRead = v.type === "阅读";
+      const oneShot = isDoc || isLink || isRead;
+      const kind = isLink ? "超链接" : isRead ? "阅读" : "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
       const short = needsTopUp(v);
       const badge = v.finished
@@ -1558,6 +1569,15 @@ function renderDetail(summary) {
       batch: $("#allAccounts").checked,
     });
   });
+  const readTimeBtn = list.querySelector("[data-readtime]");
+  if (readTimeBtn) {
+    readTimeBtn.onclick = () => startJob({
+      jobIds: [readTimeBtn.dataset.readtime],
+      chapterId: Number(readTimeBtn.dataset.chapter),
+      batch: false,
+      readMinutes: Math.ceil(Math.max(1, readRequired - readWatched)),
+    });
+  }
   list.querySelectorAll("[data-work]").forEach((el) => {
     el.onclick = () => {
       const entry = state.workByJob.get(el.dataset.work);
@@ -1767,9 +1787,13 @@ function targetAccounts(batch) {
   return ids;
 }
 
-async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
+async function startJob({ jobIds = [], chapterId = 0, batch = false, readMinutes = 0 } = {}) {
   const c = state.course;
   if (!c || state.starting) return;
+  if (readMinutes > 0) {
+    const ok = confirm(`将在${accountLabel(state.accountId)}后台补阅读时长 ${readMinutes} 分钟。\n\n超星阅读累计次日更新，期间请保持服务运行。继续？`);
+    if (!ok) return;
+  }
   const ids = targetAccounts(batch);
   if (!ids.length) {
     alert("没有可用的账号，请先登录。");
@@ -1793,6 +1817,7 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false } = {}) {
       chapterId,
       jobIds,
       autoResolve: batch,
+      readMinutes,
     };
     const results = await Promise.allSettled(ids.map((id) =>
       api(acctPath(id, "/jobs"), { method: "POST", body: JSON.stringify(body) })));

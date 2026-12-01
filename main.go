@@ -563,7 +563,7 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 				t.Type = "视频"
 			}
 			switch {
-			case t.Type == "视频" || t.Type == "文档" || cx.IsHyperlinkTask(t.Type):
+			case t.Type == "视频" || t.Type == "文档" || cx.IsHyperlinkTask(t.Type) || cx.IsReadTask(t.Type):
 				vids = append(vids, t)
 			case isWorkTask(t):
 				works = append(works, t)
@@ -763,6 +763,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		Concurrency int      `json:"concurrency"`
 		CourseName  string   `json:"courseName"`
 		AutoResolve bool     `json:"autoResolve"`
+		ReadMinutes int      `json:"readMinutes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "参数错误")
@@ -797,6 +798,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		JobIDs:      req.JobIDs,
 		Interval:    interval,
 		Concurrency: req.Concurrency,
+		ReadMinutes: req.ReadMinutes,
 	})
 	if err != nil {
 		if errors.Is(err, cx.ErrJobConflict) {

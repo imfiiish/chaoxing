@@ -265,6 +265,48 @@ func TestDocumentJobParams(t *testing.T) {
 	}
 }
 
+func TestReadTimePagePatterns(t *testing.T) {
+	preview := `var from = "266207272_152794866_258916419_hash";
+		var id = data.id;
+		id = "xwCc3l2EHtx-jZ7IsFZ5Xg==";`
+	if m := readFromRe.FindStringSubmatch(preview); len(m) < 2 || m[1] != "266207272_152794866_258916419_hash" {
+		t.Fatalf("from = %v", m)
+	}
+	if m := readPortalIDRe.FindStringSubmatch(preview); len(m) < 2 || m[1] != "xwCc3l2EHtx-jZ7IsFZ5Xg==" {
+		t.Fatalf("portal id = %v", m)
+	}
+	portal := `var ctid = 161814379;`
+	m := readInitialChapterRe.FindStringSubmatch(portal)
+	if len(m) < 2 || m[1] != "161814379" {
+		t.Fatalf("chapter = %v", m)
+	}
+	if m := readInitialChapterRe.FindStringSubmatch(`var initKid = "42";`); len(m) < 3 || m[2] != "42" {
+		t.Fatalf("initKid = %v", m)
+	}
+	if m := readTopicIDRe.FindStringSubmatch(`courseid : "204574651",`); len(m) < 2 || m[1] != "204574651" {
+		t.Fatalf("topic = %v", m)
+	}
+}
+
+func TestReadJobParams(t *testing.T) {
+	// insertreadV2 defaults microTopicId to 0, not documentJob.js's "undefined".
+	p := readJobParams(266207272, 152794866, 1223637997, "read-204574651",
+		"32d3bdd0dc4b3eac45221302ba44fe13", "")
+	for k, want := range map[string]string{
+		"jobid": "read-204574651", "knowledgeid": "1223637997",
+		"courseid": "266207272", "clazzid": "152794866",
+		"jtoken":          "32d3bdd0dc4b3eac45221302ba44fe13",
+		"checkMicroTopic": "true", "microTopicId": "0", "courseEngineInfo": "false",
+	} {
+		if got := p.Get(k); got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if got := readJobParams(1, 2, 3, "j", "t", "77").Get("microTopicId"); got != "77" {
+		t.Fatalf("microTopicId = %q, want passthrough", got)
+	}
+}
+
 func TestHyperlinkJobParams(t *testing.T) {
 	// The hyperlink module builds exactly the same query as documentJob.js.
 	p := jobCompleteParams(265770268, 156730494, 1207858073, "1758787909589891",

@@ -97,6 +97,105 @@ The progress API reports these as `type: "超链接"` with a normal `jobId`
 `ueditor.parse.js` render `modules/zt/hyperlink/index-pc.html`, so
 `/ananas/modules/hyperlink/...` does **not** exist.
 
+## Reading task points: job/readv2
+
+A 阅读 task point (the `insertreadV2` module) is completed with a single GET,
+like a document; the reading page itself is never opened.
+
+```
+GET https://mooc1.chaoxing.com/mooc-ans/job/readv2
+    ?jobid=&knowledgeid=&courseid=&clazzid=&jtoken=
+    &checkMicroTopic=true&microTopicId=0&courseEngineInfo=false
+```
+
+| Parameter | Source | Description |
+| --- | --- | --- |
+| `jobid` | `mArg.attachments[].jobid` | `read-<id>` task ID |
+| `knowledgeid` | Chapter ID (`mArg.defaults.knowledgeid`) | Same as `chapterId` |
+| `courseid`, `clazzid` | Course / class IDs | |
+| `jtoken` | `mArg.attachments[].jtoken` | Top-level attachment field |
+| `checkMicroTopic` | fixed | `true` |
+| `microTopicId` | `mArg.attachments[].microTopicId` | Defaults to `0` (the module starts at `0`, unlike documentJob.js's `undefined`) |
+| `courseEngineInfo` | fixed | `false` unless inside the task engine |
+
+Verified against `ananas/modules/read/indexV2.html` `finishJob()`. Required
+`Referer` is that iframe URL (with its `?v=` cache-busting suffix):
+
+```
+https://mooc1.chaoxing.com/ananas/modules/read/indexV2.html?v=2026-0227-1121
+```
+
+Response:
+
+```json
+{ "msg": "添加考核点成功", "status": true }
+```
+
+Attachment (`mArg.attachments[]`), from a real course:
+
+```json
+{
+  "type": "read",
+  "jobid": "read-204574651",
+  "otherInfo": "nodeId_1223637997-cpi_492422390",
+  "jtoken": "<jtoken>",
+  "enc": "<enc>",
+  "mid": "5209054846081566970823477",
+  "property": {
+    "_jobid": "read-204574651",
+    "jobid": "read-204574651",
+    "id": "204574651",
+    "mid": "5209054846081566970823477",
+    "module": "insertreadV2",
+    "read": true,
+    "title": "设计商业模式内容介绍",
+    "author": "周燕",
+    "coverurl": "http://p.ananas.chaoxing.com/star3/origin/....jpg"
+  }
+}
+```
+
+The progress API reports these as `type: "阅读"` and job IDs prefixed with
+`read-`. Marking one complete flips `status0` to `1` and `completeTime`.
+
+The older `insertread` module (`/ananas/modules/read/index.html`) is a different
+flow: its iframe opens `/mooc-ans/api/work?api=1&workId=&jobid=&needRedirect=true&type=read`,
+so this project deliberately only auto-completes `insertreadV2`.
+
+## Reading minutes: multimedia/readlog
+
+Completing a 阅读 task point (`job/readv2`) only flips the task-point status.
+The course's 阅读累计 minutes come from the reading page, which reports its
+scroll position through `multimedia/readlog`:
+
+```
+GET https://mooc1.chaoxing.com/mooc-ans/multimedia/readlog
+    ?courseid=<topic id>&chapterid=<portal chapter>&height=<px>&h=<scroll px>
+    &_from_=<token>
+```
+
+The flow is:
+
+1. `GET /mooc-ans/readv2job/preview?jobid=&djobid=&type=read&knowledgeid=&ut=s&isphone=false&clazzId=&enc=&utenc=&courseid=`
+   returns a page that opens the topic portal. It contains
+   `var from = "..."` and the encrypted portal id:
+   `id = "xw...==";`
+2. `GET /mooc-ans/zt/portal/<encrypted id>?_from_=<from>` contains
+   `var ctid = <chapterid>;` (the first portal chapter).
+3. `logs.js` then sends `readlog` immediately and every 5 seconds while the
+   scroll position changes. `courseid` is the topic id from
+   `mArg.attachments[].property.id` (for example `204574651`).
+
+The server aggregates the intervals between logs into the course's reading
+minutes. `stat2/task/s/index` explicitly says **数据次日更新**, so today's logs
+do not change `累计阅读 X 分钟 / 要求时长 Y 分钟` until the next day. The
+preview page shows the same rule for "您的阅读总时长（当天阅读时长，次日更新）".
+
+This project fills the shortfall with a background job that sends `readlog`
+every 5 seconds, cycling `h` from 0 to `height`, and stops after the requested
+minutes. The task point itself must already be completable through
+`job/readv2`; only `insertreadV2` topics have this readlog context.
+
 ## Document metadata: ananas/status
 
 `/ananas/status/{objectid}` serves both videos and documents, but the response
@@ -236,6 +335,7 @@ worth remembering:
 | `video` | `insertvideo` | 视频 | `attDuration`, `property.rt`, `isPassed`, `headOffset` |
 | `video` | `insertaudio` | 音频 | No `attDuration` / `property.rt`; rate falls back to `otherInfo` `-rt_d` → `0.9`, duration comes from `/ananas/status` |
 | `document` | `insertdoc` | 文档 | `jtoken`, `enc`; `property.pagenum` is a string |
+| `read` | `insertreadV2` | 阅读 | `property.id` is the book id; `jtoken`, `enc`; no `objectId` |
 | `workid` | `work` | 章节测验 | `property.workid` + `worktype`; see work flow |
 | (missing) | `insertbbs` | 讨论 | No `jobid`/`objectid`; not a task point |
 
@@ -425,6 +525,11 @@ result), so the only options are pacing and caching:
 | Document task-point submission | `cx/client.go` `MarkDocument` |
 | Hyperlink task-point submission | `cx/client.go` `MarkHyperlink` |
 | Hyperlink task execution / job selection | `cx/watch.go` `completeHyperlink` / `buildVideoJobs` |
+| Reading task-point submission (`job/readv2`) | `cx/client.go` `MarkRead` |
+| Reading task execution | `cx/watch.go` `completeRead` |
+| Reading-time context (preview + portal) | `cx/client.go` `ReadTimeTarget` |
+| Reading-time heartbeat (`multimedia/readlog`) | `cx/client.go` `SendReadLog` |
+| Reading-time job | `cx/watch.go` `startReadTime` / `completeReadTime` |
 | Document task execution | `cx/watch.go` `completeDocument` |
 | Course completion rate | `cx/client.go` `StuJobInfo` + `main.go` `handleAccountCourses` |
 | Task list pacing / cache / stale fallback | `cx/client.go` `taskPoints` / `TaskPointsCached` |

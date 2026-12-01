@@ -42,6 +42,7 @@ const (
 	audioRef     = mooc1 + "/ananas/modules/audio/index.html"
 	pdfRef       = mooc1 + "/ananas/modules/pdf/index.html"
 	hyperlinkRef = mooc1 + "/ananas/modules/zt/hyperlink/index-pc.html?v=2026-1125-2028"
+	readRef      = mooc1 + "/ananas/modules/read/indexV2.html?v=2026-0227-1121"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -1862,8 +1863,146 @@ func (c *Client) MarkHyperlink(courseID, clazzID, chapterID int64, jobID, jtoken
 	return c.markTaskPoint("/mooc-ans/job/hyperlink", hyperlinkRef, "超链接", params)
 }
 
-// markTaskPoint performs the GET that completes a document/hyperlink task
-// point. Both modules share the same parameters and response shape.
+// MarkRead completes a 阅读 task point (the insertreadV2 module). Like a
+// document this is a single GET; the reading page itself is never opened.
+// The module defaults microTopicId to 0 instead of the documentJob.js
+// "undefined" placeholder, so the parameter is rewritten when absent.
+func (c *Client) MarkRead(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) error {
+	if jobID == "" || jtoken == "" {
+		return errors.New("阅读任务缺少 jobid 或 jtoken")
+	}
+	return c.markTaskPoint("/mooc-ans/job/readv2", readRef, "阅读", readJobParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID))
+}
+
+// readJobParams builds the job/readv2 query. insertreadV2 starts microTopicId
+// at 0 and only replaces it when the attachment carries one, unlike the
+// document module's "undefined" placeholder.
+func readJobParams(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) url.Values {
+	params := jobCompleteParams(courseID, clazzID, chapterID, jobID, jtoken, microTopicID)
+	if params.Get("microTopicId") == "undefined" {
+		params.Set("microTopicId", "0")
+	}
+	return params
+}
+
+// ReadTimeTarget is the context a 专题阅读 page needs for its readlog
+// heartbeats. The reading minutes of a course are credited from these logs
+// (the task-point completion request alone does not add time).
+type ReadTimeTarget struct {
+	TopicID   string // reading topic id, readlog's courseid
+	ChapterID string // initial portal chapter, readlog's chapterid
+	Height    int    // content height reported by the page
+	From      string // _from_ token (course/class/user + signature)
+	PortalURL string // Referer for readlog
+}
+
+// ReadTimeTarget resolves the readlog context of one insertreadV2 task point.
+// It reads the module's preview page (to get the _from_ token and the portal
+// id) and then the portal itself (to get the initial chapter id).
+func (c *Client) ReadTimeTarget(courseID, clazzID, cpi, chapterID int64, att Attachment) (*ReadTimeTarget, error) {
+	if att.JobID == "" {
+		return nil, errors.New("阅读任务缺少 jobid")
+	}
+	studyRef := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
+	previewParams := url.Values{
+		"jobid":       {att.JobID},
+		"djobid":      {att.JobID},
+		"type":        {"read"},
+		"knowledgeid": {i64(chapterID)},
+		"ut":          {"s"},
+		"isphone":     {"false"},
+		"clazzId":     {i64(clazzID)},
+		"enc":         {att.Enc},
+		"utenc":       {""},
+		"courseid":    {i64(courseID)},
+	}
+	resp, body, err := c.get(mooc1+"/mooc-ans/readv2job/preview", previewParams, studyRef)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, newHTTPError(resp, mooc1+"/mooc-ans/readv2job/preview", body)
+	}
+	from := readFromRe.FindStringSubmatch(string(body))
+	if len(from) < 2 || from[1] == "" {
+		return nil, errors.New("阅读页面缺少 _from_ 参数（可能需要先打开一次阅读任务）")
+	}
+	portalID := ""
+	if m := readPortalIDRe.FindStringSubmatch(string(body)); len(m) > 1 {
+		portalID = m[1]
+	}
+	if portalID == "" {
+		return nil, errors.New("阅读页面缺少专题地址")
+	}
+	portalURL := mooc1 + "/mooc-ans/zt/portal/" + portalID
+	portalParams := url.Values{
+		"_from_":   {from[1]},
+		"rtag":     {""},
+		"_fromV2_": {""},
+	}
+	resp, body, err = c.get(portalURL, portalParams, mooc1+"/mooc-ans/readv2job/preview?"+previewParams.Encode())
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, newHTTPError(resp, portalURL, body)
+	}
+	chapter := readInitialChapterRe.FindStringSubmatch(string(body))
+	chapterIDText := ""
+	if len(chapter) > 1 {
+		chapterIDText = chapter[1]
+	}
+	if chapterIDText == "" && len(chapter) > 2 {
+		chapterIDText = chapter[2]
+	}
+	if chapterIDText == "" {
+		return nil, errors.New("阅读专题缺少章节 id")
+	}
+	topicID := strOf(att.Property["id"])
+	if topicID == "" {
+		if m := readTopicIDRe.FindStringSubmatch(string(body)); len(m) > 1 {
+			topicID = m[1]
+		}
+	}
+	if topicID == "" {
+		return nil, errors.New("阅读任务缺少专题 id")
+	}
+	return &ReadTimeTarget{
+		TopicID:   topicID,
+		ChapterID: chapterIDText,
+		Height:    3000,
+		From:      from[1],
+		PortalURL: portalURL,
+	}, nil
+}
+
+var (
+	readFromRe           = regexp.MustCompile(`var from = "([^"]+)"`)
+	readPortalIDRe       = regexp.MustCompile(`(?m)^\s*id = "([^"]+)";`)
+	readInitialChapterRe = regexp.MustCompile(`var (?:ctid = (\d+)|initKid = "(\d+)")`)
+	readTopicIDRe        = regexp.MustCompile(`courseid\s*:\s*"(\d+)"`)
+)
+
+// SendReadLog reports one scroll position of a 专题阅读 page. The server sums
+// the intervals between logs into the course's 阅读累计 minutes (shown the
+// next day). logs.js sends one every 5 seconds while the reader scrolls.
+func (c *Client) SendReadLog(t *ReadTimeTarget, h int) error {
+	if t == nil {
+		return errors.New("缺少阅读时长上下文")
+	}
+	params := url.Values{
+		"courseid":  {t.TopicID},
+		"chapterid": {t.ChapterID},
+		"height":    {strconv.Itoa(t.Height)},
+		"h":         {strconv.Itoa(h)},
+		"_from_":    {t.From},
+	}
+	var out map[string]any
+	return c.getJSON(mooc1+"/mooc-ans/multimedia/readlog", params, t.PortalURL, &out)
+}
+
+// markTaskPoint performs the GET that completes a document/hyperlink/阅读 task
+// point. These modules share the same parameters and response shape.
 func (c *Client) markTaskPoint(path, referer, label string, params url.Values) error {
 	var out struct {
 		Status any    `json:"status"`

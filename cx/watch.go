@@ -41,6 +41,10 @@ type Job struct {
 	ClazzID  int64 `json:"clazzId"`
 	Cpi      int64 `json:"cpi"`
 
+	// ReadMinutes marks a 补阅读时长 job: instead of finishing task points it
+	// sends readlog heartbeats for this many minutes.
+	ReadMinutes int `json:"readMinutes,omitempty"`
+
 	mu      sync.Mutex
 	running bool
 	queued  bool
@@ -161,12 +165,19 @@ func IsHyperlinkTask(typ string) bool {
 	return false
 }
 
+// IsReadTask reports whether a progress task type is a 阅读 task point
+// (insertreadV2). The reading page itself is never opened; a single GET to
+// job/readv2 marks it complete, like a document.
+func IsReadTask(typ string) bool {
+	return typ == "阅读"
+}
+
 func isWatchableType(typ string) bool {
 	switch typ {
 	case "视频", "文档", "音频":
 		return true
 	}
-	return IsHyperlinkTask(typ)
+	return IsHyperlinkTask(typ) || IsReadTask(typ)
 }
 
 // Manager owns every running watch job.
@@ -215,6 +226,10 @@ type WatchOptions struct {
 	JobIDs      []string // empty = all unfinished videos
 	Interval    time.Duration
 	Concurrency int // videos watched in parallel, default 4
+
+	// ReadMinutes > 0 starts a 补阅读时长 job for the read task in ChapterID
+	// (JobIDs[0] must be its read-... job id) instead of a normal task job.
+	ReadMinutes int
 }
 
 // Start creates and launches a background job.
@@ -226,6 +241,9 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		opts.Interval = 5 * time.Second
 	}
 	opts.Concurrency = clampConcurrency(opts.Concurrency)
+	if opts.ReadMinutes > 0 {
+		return m.startReadTime(c, course, opts)
+	}
 	tasks, err := c.TaskPoints(course.CourseID, course.ClazzID, course.Cpi)
 	if err != nil {
 		return nil, err
@@ -277,6 +295,61 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	return &snap, nil
 }
 
+// startReadTime launches a single-task job that reports readlog heartbeats
+// for opts.ReadMinutes. The reading minutes are credited per course and only
+// appear in the statistics the next day, so the job is separate from the
+// one-shot task-point completion.
+func (m *Manager) startReadTime(c *Client, course Course, opts WatchOptions) (*JobSnapshot, error) {
+	if opts.ChapterID == 0 || len(opts.JobIDs) == 0 || opts.JobIDs[0] == "" {
+		return nil, errors.New("缺少阅读任务参数")
+	}
+	minutes := opts.ReadMinutes
+	if minutes < 1 {
+		return nil, errors.New("补阅读时长至少 1 分钟")
+	}
+	if minutes > 600 {
+		minutes = 600
+	}
+	v := &VideoJob{
+		ChapterID: opts.ChapterID,
+		Type:      "阅读时长",
+		Name:      fmt.Sprintf("补阅读时长 %d 分钟", minutes),
+		JobID:     opts.JobIDs[0],
+		Status:    "pending",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	job := &Job{
+		ID:          fmt.Sprintf("job-%d", time.Now().UnixNano()),
+		AccountID:   m.ownerID,
+		Title:       course.CourseName,
+		Created:     time.Now(),
+		CourseID:    course.CourseID,
+		ClazzID:     course.ClazzID,
+		Cpi:         course.Cpi,
+		running:     true,
+		cancel:      cancel,
+		videos:      []*VideoJob{v},
+		ReadMinutes: minutes,
+	}
+	job.log("创建补阅读时长任务：%s，%d 分钟", job.Title, minutes)
+	if err := m.insert(job, map[string]bool{v.JobID: true}); err != nil {
+		cancel()
+		return nil, err
+	}
+	go func() {
+		job.log("任务开始")
+		// logs.js reports every 5 seconds; a longer interval would make the
+		// server drop most of the elapsed time.
+		runJob(ctx, c, course, job, 5*time.Second, 1, m.sem)
+		job.mu.Lock()
+		job.running = false
+		job.mu.Unlock()
+		cancel()
+	}()
+	snap := job.snapshot()
+	return &snap, nil
+}
+
 func isMediaTaskType(typ string) bool {
 	return typ == "视频" || typ == "音频"
 }
@@ -291,8 +364,8 @@ func needsTopUp(t VideoTask) bool {
 	return watchShortfall(t.WatchTime, t.DurationSeconds) > 0
 }
 
-// buildVideoJobs selects the task points a watch job will process. Hyperlinks
-// are single-request task points like documents.
+// buildVideoJobs selects the task points a watch job will process. Hyperlinks,
+// documents and 阅读 points are single-request task points.
 func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 	wanted := map[string]bool{}
 	for _, id := range opts.JobIDs {
@@ -393,6 +466,10 @@ func runJob(ctx context.Context, c *Client, course Course, job *Job, interval ti
 					runOne = completeDocument
 				case IsHyperlinkTask(v.Type):
 					runOne = completeHyperlink
+				case IsReadTask(v.Type):
+					runOne = completeRead
+				case v.Type == "阅读时长":
+					runOne = completeReadTime
 				}
 				var passed bool
 				var err error
@@ -809,6 +886,129 @@ func completeHyperlink(ctx context.Context, c *Client, course Course, job *Job, 
 	if err := c.MarkHyperlink(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken, att.MicroTopicID); err != nil {
 		return false, fmt.Errorf("提交超链接任务失败: %w", err)
 	}
+	return true, nil
+}
+
+// completeRead completes a 阅读 task point (insertreadV2) with a single
+// job/readv2 request. The jtoken comes from the chapter's mArg attachment.
+func completeRead(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return false, context.Canceled
+	}
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		if atts[i].JobID == v.JobID {
+			att = &atts[i]
+			break
+		}
+	}
+	if att == nil {
+		return false, errors.New("未找到阅读资源（可能需要在学习页手动打开）")
+	}
+	if att.Passed() {
+		return true, nil
+	}
+	if att.JToken == "" {
+		return false, errors.New("阅读任务缺少 jtoken（可能需要在学习页手动打开一次）")
+	}
+	if att.Module != "" && att.Module != "insertreadV2" {
+		return false, fmt.Errorf("不支持的阅读模块 %s（仅支持 insertreadV2）", att.Module)
+	}
+	name := att.Name
+	if name == "" {
+		name = v.Name
+	}
+	logf("  提交阅读任务：%s", shortName(name))
+	if err := c.MarkRead(course.CourseID, course.ClazzID, v.ChapterID, v.JobID, att.JToken, att.MicroTopicID); err != nil {
+		return false, fmt.Errorf("提交阅读任务失败: %w", err)
+	}
+	return true, nil
+}
+
+// completeReadTime keeps reporting readlog heartbeats for job.ReadMinutes.
+// The task point is already complete; this only feeds the course's 阅读累计
+// minutes (the server aggregates the intervals between logs and updates the
+// visible statistics the next day).
+func completeReadTime(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	case <-ctx.Done():
+		return false, context.Canceled
+	}
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		if atts[i].JobID == v.JobID {
+			att = &atts[i]
+			break
+		}
+	}
+	if att == nil {
+		for i := range atts {
+			if atts[i].Type == "read" {
+				att = &atts[i]
+				break
+			}
+		}
+	}
+	if att == nil {
+		return false, errors.New("未找到阅读资源（可能需要在学习页手动打开）")
+	}
+	if att.Module != "" && att.Module != "insertreadV2" {
+		return false, fmt.Errorf("不支持的阅读模块 %s（仅支持 insertreadV2）", att.Module)
+	}
+	target, err := c.ReadTimeTarget(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID, *att)
+	if err != nil {
+		return false, fmt.Errorf("读取阅读时长参数失败: %w", err)
+	}
+	interval = 5 * time.Second
+	height := target.Height
+	if height <= 0 {
+		height = 3000
+	}
+	step := height / 60
+	if step < 10 {
+		step = 10
+	}
+	deadline := time.Now().Add(time.Duration(job.ReadMinutes) * time.Minute)
+	started := time.Now()
+	nextReport := time.Minute
+	h := 0
+	for {
+		if ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if err := c.SendReadLog(target, h); err != nil {
+			return false, fmt.Errorf("上报阅读时长失败: %w", err)
+		}
+		elapsed := time.Since(started)
+		if elapsed >= nextReport {
+			logf("  已补阅读时长 %d/%d 分钟", int(elapsed.Minutes()), job.ReadMinutes)
+			nextReport += time.Minute
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		if !sleepCtx(ctx, jitter(interval)) {
+			return false, context.Canceled
+		}
+		h += step
+		if h > height {
+			h = 0
+		}
+	}
+	logf("  补阅读时长完成：%d 分钟（超星阅读数据次日更新）", job.ReadMinutes)
 	return true, nil
 }
 
