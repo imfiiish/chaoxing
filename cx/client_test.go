@@ -151,6 +151,37 @@ func TestHTMLResponseError(t *testing.T) {
 	}
 }
 
+// The antispider page answers 202 with <title>提示页面</title>. Chapter card
+// parsing used to treat it as "this chapter has no attachments", which surfaced
+// as the bogus "未找到视频资源" message and also poisoned the 90s cache.
+func TestIsAntiBotPage(t *testing.T) {
+	challenge := []byte(`<!doctype html><html><head><title>提示页面</title></head>` +
+		`<body><div class="warn"></div><p>【9010】操作异常，请输入图片中的验证码</p></body></html>`)
+	if !isAntiBotPage(challenge) {
+		t.Fatal("challenge page should be detected")
+	}
+	if !isAntiBotPage([]byte(`<script>location.href="/antispiderShowVerify.ac"</script>`)) {
+		t.Fatal("antispider redirect should be detected")
+	}
+	// Normal study/cards HTML must not be mistaken for a challenge page.
+	normal := []byte(`<html><body><p>提示 当前章节还有任务点未完成，是否去完成？</p>` +
+		`<script>mArg = {"attachments":[]}</script></body></html>`)
+	if isAntiBotPage(normal) {
+		t.Fatal("normal study page must not match")
+	}
+
+	err := htmlResponseError("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards", challenge)
+	msg := err.Error()
+	for _, want := range []string{"超星暂时限制了这个接口", "【9010】操作异常", "等 1-2 分钟再试"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q should contain %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "提示页面（提示页面") {
+		t.Fatalf("duplicated title in %q", msg)
+	}
+}
+
 func TestTaskPointsStaleCache(t *testing.T) {
 	c := New("", "") // no credentials: every refetch fails
 	c.storeTasks("1/2/3", []ChapterTasks{{ID: 7, Label: "1.1", Name: "绪论"}})

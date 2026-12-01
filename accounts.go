@@ -165,6 +165,7 @@ func (a *Account) view() AccountView {
 	a.mu.Lock()
 	v.Error = a.lastErr
 	a.mu.Unlock()
+	v.Captchas = a.client.Captchas()
 	return v
 }
 
@@ -182,6 +183,10 @@ type AccountView struct {
 	ActiveJobs int       `json:"activeJobs"`
 	TotalJobs  int       `json:"totalJobs"`
 	Added      time.Time `json:"added"`
+
+	// Captchas lists the pending anti-bot challenges; the dashboard shows the
+	// image and posts the answer back for each host.
+	Captchas []cx.CaptchaChallenge `json:"captchas,omitempty"`
 }
 
 type HubSummary struct {
@@ -190,6 +195,7 @@ type HubSummary struct {
 	ActiveJobs int   `json:"activeJobs"`
 	TotalJobs  int   `json:"totalJobs"`
 	Requests   int64 `json:"requests"`
+	Captchas   int   `json:"captchas"`
 }
 
 // Hub owns every configured account.
@@ -365,6 +371,7 @@ func (h *Hub) Summary() HubSummary {
 		s.ActiveJobs += active
 		s.TotalJobs += total
 		s.Requests += a.client.Requests()
+		s.Captchas += len(a.client.Captchas())
 	}
 	return s
 }

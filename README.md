@@ -73,6 +73,7 @@ cd chaoxing
 | 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
 | 批量开课 | 勾选“所有账号一起刷”后，按课程 ID 或课程名在其他账号上自动匹配并启动 |
 | 文档 / 超链接任务点 | 通过 `job/document`、`job/hyperlink` 一键完成 PDF / PPT / Word 和外链任务点，无需下载或打开链接 |
+| 风控验证码 | 被超星返回「提示页面」（HTTP 202 + `antispiderShowVerify.ac`）时，抓取该域名的验证码图片并在控制台输入；验证通过后不重登，被拦下的任务自动继续 |
 | 任务看板 | 汇总所有账号任务，按账号筛选，保留左右栏滚动位置，实时日志 |
 | 图片代理 | 课程封面、头像走 `/api/img` 绕过 CDN Referer 防盗链 |
 | 单页控制台 | 原生 HTML/CSS/JS，嵌入二进制，无 npm 依赖 |
@@ -137,6 +138,32 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
   4. 被限流时退回到上一次成功的数据，并在界面顶部提示「超星暂时限制了进度接口」，
      而不是直接报错。冷却 1–2 分钟后自动恢复正常（接口失败不会弹掉登录态）。
 
+### 风控验证码（提示页面）
+
+除了上面的进度接口，`multimedia/log`（视频心跳）、`knowledge/cards`（章节卡片）、
+`study-data/index` 也会返回同一个 **HTTP 202 + `antispiderShowVerify.ac`** 页面：
+
+```html
+<title>提示页面</title>
+<p>【9010】操作异常，请输入图片中的验证码</p>
+<form action="/html/processVerify.ac"><input name="ucode" maxlength="4"></form>
+<img src="/processVerifyPng.ac?t=...">
+```
+
+处理方式：
+
+1. 所有上游响应都经过 `rawWith`，命中 `提示页面` / `antispider` / `【9010】` / `【9011】` /
+   `请输入图片中的验证码` 时记为「该域名的待验证挑战」（按 `mooc1` / `stat2-ans` 分开记）；
+2. 控制台轮询 `/api/accounts` 时账号卡片出现「需输入验证码」，自动弹窗显示
+   `/processVerifyPng.ac` 图片（服务端带着该域名的 Cookie 去取，域名白名单限制在 `*.chaoxing.com`）；
+3. 输入的 4 位字符提交给同域名的 `/html/processVerify.ac`（`app=0&ucode=`），
+   错误答案返回 400 并累加尝试次数、换一张图；
+4. 验证成功后不重新登录（重新登录会换 Cookie jar、把刚解开的验证也一起丢掉），
+   刷课任务在下一次重试（最多 60 秒）时自动恢复；
+5. 若风控自己解除，下一次成功请求会立刻清掉这条待验证记录，不会一直提示。
+
+**单账号并发 16 及以上很容易触发**，两门课同时开 16 并发会叠加成 32 路心跳，日常建议 2–4。
+
 ## 配置
 
 | 环境变量 | 默认 | 说明 |
@@ -165,6 +192,9 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | POST | `/api/accounts/{id}/login` | 重新登录 |
 | POST | `/api/accounts/{id}/relogin` | 强制重新登录 |
 | POST | `/api/accounts/{id}/logout` | 退出 |
+| GET | `/api/accounts/{id}/captcha` | 待输入的风控验证码（`host` / `message` / 已尝试次数） |
+| GET | `/api/accounts/{id}/captcha/image?host=` | 该域名的验证码 PNG（服务端代取，浏览器不直连超星） |
+| POST | `/api/accounts/{id}/captcha` | `{"host","code"}` 提交 4 位验证码；错误返回 400 并累加尝试次数 |
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=&page=` | 视频 / 文档任务点（每页 4 个上游页）+ 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/overview?cpi=` | 课程概览（stat2 学习记录 + 待办） |

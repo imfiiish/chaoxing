@@ -13,6 +13,9 @@ const state = {
   work: null,
   workByJob: new Map(),
   cookieAccount: null,
+  captchaAccount: null,
+  captchaItems: [],
+  captchaPrompted: new Set(),
   pollTimer: null,
   lastRunning: false,
   drawerCache: {},
@@ -148,7 +151,10 @@ function renderOverview() {
     `<span class="ov"><b>${s.accounts || 0}</b> 账号</span>` +
     `<span class="ov"><b>${s.loggedIn || 0}</b> 已登录</span>` +
     `<span class="ov"><b>${s.activeJobs || 0}</b> 运行中</span>` +
-    `<span class="ov" title="本进程启动以来所有账号发往超星的 HTTP 请求数"><b>${s.requests || 0}</b> 上游请求</span>`;
+    `<span class="ov" title="本进程启动以来所有账号发往超星的 HTTP 请求数"><b>${s.requests || 0}</b> 上游请求</span>` +
+    (s.captchas
+      ? `<span class="ov warn" title="有账号被超星风控拦截，需要输入一次图片验证码"><b>${s.captchas}</b> 待验证码</span>`
+      : "");
 }
 
 function renderAccounts() {
@@ -166,6 +172,10 @@ function renderAccounts() {
       ? '<span class="pill good">已登录</span>'
       : '<span class="pill warn">未登录</span>';
     const err = a.error ? `<div class="msg bad small">${esc(a.error)}</div>` : "";
+    const caps = a.captchas || [];
+    const capBadge = caps.length
+      ? `<span class="pill warn" title="${esc(caps.map((c) => c.host).join("、"))}">需输入验证码</span>`
+      : "";
     return `<div class="account-card ${active ? "active" : ""}" data-select="${esc(a.id)}">
       ${avatar}
       <div class="acc-info">
@@ -176,11 +186,13 @@ function renderAccounts() {
           ${a.auth === "cookie" ? '<span class="pill">Cookie 登录</span>' : ""}
           ${a.activeJobs ? `<span class="pill">${a.activeJobs} 个任务运行中</span>` : ""}
           ${a.totalJobs ? `<span class="pill">${a.totalJobs} 个历史任务</span>` : ""}
+          ${capBadge}
         </div>
         ${err}
       </div>
       <div class="acc-actions">
         <button class="tiny primary" data-open="${esc(a.id)}">查看课程</button>
+        ${caps.length ? `<button class="tiny warn" data-captcha="${esc(a.id)}">输入验证码</button>` : ""}
         <button class="tiny ghost" data-relogin="${esc(a.id)}">重登</button>
         <button class="tiny ghost" data-cookie="${esc(a.id)}" title="粘贴 / 更新浏览器 Cookie">Cookie</button>
         <button class="tiny ghost" data-logout="${esc(a.id)}" ${a.loggedIn ? "" : "disabled"}>退出</button>
@@ -206,6 +218,12 @@ function renderAccounts() {
       }
       await refreshAccounts();
       if (el.dataset.relogin === state.accountId) await loadCourses();
+    };
+  });
+  grid.querySelectorAll("[data-captcha]").forEach((el) => {
+    el.onclick = (ev) => {
+      ev.stopPropagation();
+      openCaptchaDialog(el.dataset.captcha);
     };
   });
   grid.querySelectorAll("[data-cookie]").forEach((el) => {
@@ -238,6 +256,144 @@ function renderAccounts() {
       await refreshAccounts();
     };
   });
+  maybePromptCaptcha();
+}
+
+// --------------------------------------------------------------- captcha
+
+const captchaImageUrl = (id, host) =>
+  `${acctPath(id, "/captcha/image")}?host=${encodeURIComponent(host)}&t=${Date.now()}`;
+
+async function openCaptchaDialog(id) {
+  state.captchaAccount = id;
+  const a = accountById(id);
+  $("#captchaAccountName").textContent = a
+    ? `${a.name || a.phone}（${a.phone}）` : id;
+  const msg = $("#captchaDialogMsg");
+  msg.className = "msg";
+  msg.textContent = "";
+  const dlg = $("#captchaDialog");
+  if (!dlg.open) dlg.showModal();
+  await renderCaptchaList();
+}
+
+async function renderCaptchaList() {
+  const id = state.captchaAccount;
+  if (!id) return;
+  const list = $("#captchaList");
+  let data;
+  try {
+    data = await api(acctPath(id, "/captcha"));
+  } catch (e) {
+    list.innerHTML = `<div class="msg bad">读取验证码失败：${esc(e.message)}</div>`;
+    return;
+  }
+  state.captchaItems = data.items || [];
+  if (!state.captchaItems.length) {
+    list.innerHTML = `<div class="muted">这个账号当前没有待输入的验证码了。</div>`;
+    return;
+  }
+  list.innerHTML = state.captchaItems.map((c, i) => `
+    <div class="captcha-row" data-host="${esc(c.host)}">
+      <div class="captcha-meta">
+        <div>${esc(c.message || "超星风控验证")}</div>
+        <code>${esc(c.host)}</code>
+        ${c.attempts
+          ? `<div class="captcha-warn">已尝试 ${c.attempts} 次${c.lastError ? "：" + esc(c.lastError) : ""}</div>`
+          : ""}
+        <input data-code="${i}" maxlength="4" autocomplete="off" spellcheck="false"
+          placeholder="输入 4 位字符" />
+      </div>
+      <img alt="验证码" title="点击换一张" data-refresh="${i}"
+        src="${esc(captchaImageUrl(id, c.host))}" />
+    </div>`).join("");
+  list.querySelectorAll("[data-refresh]").forEach((el) => {
+    el.onerror = () => { el.title = "图片加载失败，点一下重试"; };
+    el.onclick = () => {
+      const item = state.captchaItems[Number(el.dataset.refresh)];
+      if (item) el.src = captchaImageUrl(id, item.host);
+    };
+  });
+  list.querySelectorAll("input[data-code]").forEach((el) => {
+    el.onkeydown = (ev) => { if (ev.key === "Enter") solveCaptcha(); };
+  });
+  const first = list.querySelector("input[data-code]");
+  if (first) setTimeout(() => first.focus(), 30);
+}
+
+function closeCaptchaDialog() {
+  state.captchaAccount = null;
+  const dlg = $("#captchaDialog");
+  if (dlg.open) dlg.close();
+}
+
+async function solveCaptcha() {
+  const id = state.captchaAccount;
+  if (!id) return;
+  const rows = [...$("#captchaList").querySelectorAll(".captcha-row")];
+  const answers = rows.map((row, i) => ({
+    host: row.dataset.host,
+    code: (row.querySelector(`input[data-code="${i}"]`)?.value || "").trim(),
+  })).filter((a) => a.code);
+  const msg = $("#captchaDialogMsg");
+  if (!answers.length) {
+    msg.className = "msg bad";
+    msg.textContent = "先填入图片里的验证码";
+    return;
+  }
+  const btn = $("#captchaSolve");
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在提交…";
+  const errors = [];
+  for (const a of answers) {
+    try {
+      await api(acctPath(id, "/captcha"), {
+        method: "POST", body: JSON.stringify(a),
+      });
+    } catch (e) {
+      errors.push(`${a.host}：${e.message}`);
+    }
+  }
+  btn.disabled = false;
+  await refreshAccounts();
+  await renderCaptchaList();
+  if (errors.length) {
+    msg.className = "msg bad";
+    msg.textContent = errors.join("；");
+    return;
+  }
+  if ((accountById(id)?.captchas || []).length) {
+    msg.className = "msg bad";
+    msg.textContent = "还有域名需要验证码，继续输入即可。";
+    return;
+  }
+  msg.className = "msg good";
+  msg.textContent = "验证通过，被拦下的任务会自动继续。";
+  await poll(true);
+  setTimeout(closeCaptchaDialog, 1200);
+}
+
+// maybePromptCaptcha opens the dialog once per (account, host) so a running
+// job that hit the wall keeps going instead of waiting for a badge to be
+// noticed. Closing it does not re-open until a new challenge appears.
+function maybePromptCaptcha() {
+  const dlg = $("#captchaDialog");
+  if (!dlg || dlg.open || !state.accounts.length) return;
+  const alive = new Set();
+  for (const a of state.accounts) {
+    for (const c of a.captchas || []) {
+      const key = `${a.id}|${c.host}`;
+      alive.add(key);
+      if (state.captchaPrompted.has(key)) continue;
+      state.captchaPrompted.add(key);
+      openCaptchaDialog(a.id);
+      return;
+    }
+  }
+  for (const key of [...state.captchaPrompted]) {
+    if (!alive.has(key)) state.captchaPrompted.delete(key);
+  }
 }
 
 async function addAccount(ev) {
@@ -1608,6 +1764,12 @@ function bindEvents() {
   $("#cookieDialog").addEventListener("cancel", () => { state.cookieAccount = null; });
   $("#cookieDialog").addEventListener("click", (ev) => {
     if (ev.target === $("#cookieDialog")) closeCookieDialog();
+  });
+  $("#captchaClose").onclick = closeCaptchaDialog;
+  $("#captchaSolve").onclick = solveCaptcha;
+  $("#captchaDialog").addEventListener("cancel", () => { state.captchaAccount = null; });
+  $("#captchaDialog").addEventListener("click", (ev) => {
+    if (ev.target === $("#captchaDialog")) closeCaptchaDialog();
   });
   $("#loginAllBtn").onclick = loginAll;
   $("#refreshAccounts").onclick = () => refreshAccounts();

@@ -93,6 +93,12 @@ type Client struct {
 	cookies      []*http.Cookie
 	cookieHeader string
 
+	// Pending anti-bot challenges, keyed by the host that issued them. They
+	// carry the captcha image the user has to solve before the session works
+	// again (see captcha.go).
+	captchaMu sync.Mutex
+	captcha   map[string]*CaptchaChallenge
+
 	cache *ttlCache
 
 	warmMu   sync.Mutex
@@ -184,6 +190,9 @@ func (c *Client) resetSession() {
 	c.sessionMu.Lock()
 	c.http = newHTTPClient(c.bootstrapCookies())
 	c.sessionMu.Unlock()
+	// A fresh cookie jar means a fresh anti-bot state: old challenges cannot
+	// be answered any more.
+	c.ClearCaptchas()
 	if c.cache != nil {
 		c.cache.invalidate("")
 	}
@@ -424,6 +433,7 @@ func (c *Client) rawWith(method, u string, params, form url.Values, referer stri
 	if err != nil {
 		return resp, nil, err
 	}
+	c.noteUpstreamOK(u, resp.StatusCode, data)
 	return resp, data, nil
 }
 
@@ -486,7 +496,7 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 			return &HTTPError{Code: resp.StatusCode, URL: u}
 		}
 		if looksLikeHTML(body) {
-			lastErr = htmlResponseError(u, body)
+			lastErr = c.antiBotError(u, body)
 			continue
 		}
 		zeroValue(out)
@@ -511,7 +521,7 @@ func (c *Client) getJSONOnce(u string, params url.Values, referer string, out an
 		return &HTTPError{Code: resp.StatusCode, URL: u}
 	}
 	if looksLikeHTML(body) {
-		return htmlResponseError(u, body)
+		return c.antiBotError(u, body)
 	}
 	zeroValue(out)
 	if err := DecodeJSON(body, out); err != nil {
@@ -534,6 +544,31 @@ func looksLikeHTML(data []byte) bool {
 
 var htmlTitleRe = regexp.MustCompile(`(?is)<title>(.*?)</title>`)
 
+// antiBotMarkers are the strings Chaoxing's interstitial challenge page
+// (antispiderShowVerify.ac, <title>提示页面</title>) contains. The page is
+// HTTP 202 HTML, so any parser that expects JSON or an `mArg = {...}` block
+// silently sees "nothing" unless it is checked for explicitly.
+var antiBotMarkers = []string{
+	"antispider",
+	"提示页面",
+	"请输入图片中的验证码",
+	"【9010】",
+	"【9011】",
+}
+
+// isAntiBotPage reports whether body is the anti-bot challenge page instead of
+// real data. Plain HTML study pages must not match, so the markers stay
+// specific.
+func isAntiBotPage(body []byte) bool {
+	s := string(body)
+	for _, m := range antiBotMarkers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func htmlResponseError(u string, body []byte) error {
 	hint := ""
 	if m := htmlTitleRe.FindSubmatch(body); len(m) > 1 {
@@ -542,7 +577,31 @@ func htmlResponseError(u string, body []byte) error {
 	if hint == "" {
 		hint = "HTML 页面"
 	}
-	return fmt.Errorf("%w: %s 返回 HTML 页面（可能触发风控或需要验证）: %s；等 1-2 分钟再试通常就恢复了", ErrAntiBot, u, hint)
+	if extra := strings.TrimSpace(visibleText(body)); extra != "" {
+		if strings.Contains(extra, hint) {
+			hint = extra
+		} else {
+			hint += "（" + extra + "）"
+		}
+	}
+	return fmt.Errorf("%w: %s 返回 HTML 页面（可能触发风控或需要验证）: %s；等 1-2 分钟再试通常就恢复了。并发建议降到 2-4", ErrAntiBot, u, hint)
+}
+
+var (
+	stripBlocksRe = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
+	stripTagsRe   = regexp.MustCompile(`<[^>]+>`)
+)
+
+// visibleText keeps the human readable part of a challenge page so the error
+// message can quote what Chaoxing actually said (e.g. 【9010】操作异常，请输入图片中的验证码).
+func visibleText(body []byte) string {
+	s := stripBlocksRe.ReplaceAllString(string(body), " ")
+	s = stripTagsRe.ReplaceAllString(s, " ")
+	s = strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
+	if len(s) > 120 {
+		s = string([]rune(s)[:120]) + "…"
+	}
+	return s
 }
 
 func zeroValue(out any) {
@@ -744,8 +803,8 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 	// this URL too, not only for the JSON endpoints. Treat that as ErrAntiBot
 	// so taskPoints refreshes the token and retries instead of using empty
 	// pEnc/jobEnc and then failing on progress/detail.
-	if strings.Contains(page, "antispider") || strings.Contains(html, "提示页面") {
-		return nil, htmlResponseError(stat+"/study-data/index", body)
+	if strings.Contains(page, "antispider") || isAntiBotPage(body) {
+		return nil, c.antiBotError(stat+"/study-data/index", body)
 	}
 	if resp != nil && resp.StatusCode != http.StatusOK {
 		return nil, &HTTPError{Code: resp.StatusCode, URL: stat + "/study-data/index"}
@@ -1237,7 +1296,7 @@ func (c *Client) taskPointPages(courseID, clazzID, cpi int64, first, last int) (
 		case resp.StatusCode < 200 || resp.StatusCode >= 300:
 			return nil, totalPage, &HTTPError{Code: resp.StatusCode, URL: statAPI + "/task/s/progress/detail"}
 		case looksLikeHTML(body):
-			lastErr = htmlResponseError(statAPI+"/task/s/progress/detail", body)
+			lastErr = c.antiBotError(statAPI+"/task/s/progress/detail", body)
 			if retries >= maxRetries {
 				return nil, totalPage, lastErr
 			}
@@ -1349,6 +1408,12 @@ func (c *Client) chapterCardsCached(courseID, clazzID, cpi, chapterID int64) ([]
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(b.atts) == 0 {
+		// An empty card list is never cached: a transient upstream problem (or
+		// a chapter whose cards need a real page open) would otherwise poison
+		// every retry for the next 90 seconds.
+		c.cache.invalidate(key)
+	}
 	return b.atts, b.defaults, nil
 }
 
@@ -1383,6 +1448,13 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 		return nil, nil, err
 	}
 	_ = resp
+	// The study page normally answers 200 HTML. When the account gets rate
+	// limited it serves the antispider "提示页面" instead; that page has no
+	// cardcount and no mArg block, so without this check every task point
+	// would look like "视频资源不存在".
+	if isAntiBotPage(body) {
+		return nil, nil, c.antiBotError(mooc1+"/mooc-ans/mycourse/studentstudyAjax", body)
+	}
 	cardCount := 0
 	if m := cardCountRe.FindSubmatch(body); len(m) > 1 {
 		cardCount, _ = strconv.Atoi(string(m[1]))
@@ -1418,6 +1490,9 @@ func (c *Client) chapterCards(courseID, clazzID, cpi, chapterID int64) ([]Attach
 		}
 		if strings.Contains(string(page), "章节未开放") {
 			return nil, nil, ErrChapterLocked
+		}
+		if isAntiBotPage(page) {
+			return nil, nil, c.antiBotError(mooc1+"/mooc-ans/knowledge/cards", page)
 		}
 		arg := extractJSONAfter(string(page), "mArg = {")
 		if arg == nil {

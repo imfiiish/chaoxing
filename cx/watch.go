@@ -372,6 +372,14 @@ func runJob(ctx context.Context, c *Client, course Course, job *Job, interval ti
 						break
 					}
 					if attempt < 3 {
+						if errors.Is(err, ErrAntiBot) {
+							job.log("  %s 被超星风控拦下，等待 60 秒后重试（并发建议降到 2-4）", shortName(v.Name))
+							if !sleepCtx(ctx, 60*time.Second) {
+								err = context.Canceled
+								break
+							}
+							continue
+						}
 						job.log("  %s 第 %d 次未完成，5 秒后重试", shortName(v.Name), attempt)
 						if !sleepCtx(ctx, 5*time.Second) {
 							err = context.Canceled

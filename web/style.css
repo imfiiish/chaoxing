@@ -117,6 +117,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 button.primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
 button.ghost { background: transparent; border-color: var(--line); color: var(--muted); }
 button.danger { background: rgba(248, 113, 113, .16); border-color: rgba(248, 113, 113, .4); color: #ffd5d5; }
+button.warn { background: rgba(251, 191, 36, .16); border-color: rgba(251, 191, 36, .4); color: #ffe8b0; }
 button.small { padding: 6px 10px; font-size: 12px; }
 button.tiny { padding: 4px 9px; font-size: 12px; border-radius: 8px; }
 
@@ -283,6 +284,7 @@ footer {
 .overview { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .overview .ov { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .overview .ov b { color: var(--text); font-size: 18px; margin-right: 4px; }
+.overview .ov.warn b { color: var(--warn); }
 
 .add-account { margin-bottom: 16px; padding: 16px 18px; }
 .add-form { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
@@ -351,6 +353,36 @@ footer {
 @media (max-width: 560px) {
   .account-card { flex-wrap: wrap; }
 }
+
+/* ------------------------------------------------- captcha dialog */
+
+.captcha-dialog .captcha-hint { padding: 10px 20px 0; font-size: 12px; line-height: 1.7; }
+.captcha-list { display: grid; gap: 12px; padding: 14px 20px 4px; }
+.captcha-row {
+  display: grid; gap: 8px;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .018);
+}
+.captcha-row .captcha-meta { display: grid; gap: 4px; font-size: 12px; }
+.captcha-row .captcha-meta code { color: var(--text); font-size: 11px; }
+.captcha-row img {
+  width: 104px; height: 44px; flex: none;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: #fff; cursor: pointer;
+}
+.captcha-row input {
+  width: 100%; padding: 9px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 16px; letter-spacing: 4px; text-transform: uppercase;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg); color: var(--text);
+}
+.captcha-row input:focus { outline: none; border-color: var(--accent); }
+.captcha-warn { color: var(--warn, #f5b942); }
 
 /* ------------------------------------------------- chapter quiz dialog */
 

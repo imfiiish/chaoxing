@@ -745,7 +745,7 @@ func (c *Client) SubmitWork(courseID, clazzID, cpi, chapterID int64, jobID strin
 		return nil, err
 	}
 	if looksLikeHTML(body) {
-		return nil, htmlResponseError(u, body)
+		return nil, c.antiBotError(u, body)
 	}
 	var payload struct {
 		Status    any    `json:"status"`
@@ -851,7 +851,7 @@ func (c *Client) workValidate(page *WorkPage) error {
 		return err
 	}
 	if looksLikeHTML(body) {
-		return htmlResponseError(mooc1+"/mooc-ans/work/validate", body)
+		return c.antiBotError(mooc1+"/mooc-ans/work/validate", body)
 	}
 	var payload struct {
 		Status any    `json:"status"`

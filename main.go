@@ -43,6 +43,9 @@ func main() {
 	mux.HandleFunc("POST /api/accounts/{id}/relogin", handleAccountLogin)
 	mux.HandleFunc("POST /api/accounts/{id}/cookies", handleAccountCookies)
 	mux.HandleFunc("POST /api/accounts/{id}/logout", handleAccountLogout)
+	mux.HandleFunc("GET /api/accounts/{id}/captcha", handleAccountCaptcha)
+	mux.HandleFunc("GET /api/accounts/{id}/captcha/image", handleAccountCaptchaImage)
+	mux.HandleFunc("POST /api/accounts/{id}/captcha", handleAccountCaptchaSolve)
 	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/overview", handleCourseOverview)
@@ -235,6 +238,63 @@ func handleAccountLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	acct.logout()
 	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
+}
+
+// handleAccountCaptcha lists the pending anti-bot challenges of one account.
+func handleAccountCaptcha(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": acct.client.Captchas(),
+		"hint":  "超星风控只校验这一次：输入图片里的 4 位字符后，这个域名上的请求会立即恢复。",
+	})
+}
+
+// handleAccountCaptchaImage proxies the captcha PNG of one host so the browser
+// never has to reach chaoxing.com directly (and the cookies stay server side).
+func handleAccountCaptchaImage(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	png, contentType, err := acct.client.CaptchaImage(r.URL.Query().Get("host"))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(png)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(png)
+}
+
+// handleAccountCaptchaSolve submits the typed answer and reports whether the
+// block is gone.
+func handleAccountCaptchaSolve(w http.ResponseWriter, r *http.Request) {
+	acct, ok := lookupAccount(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if err := acct.client.SolveCaptcha(req.Host, req.Code); err != nil {
+		status := http.StatusBadRequest
+		if !errors.Is(err, cx.ErrCaptchaWrong) {
+			status = http.StatusBadGateway
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error(), "account": acct.view()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acct.view()})
 }
 
 func handleAccountCourses(w http.ResponseWriter, r *http.Request) {

@@ -141,6 +141,26 @@
     </div>
   </dialog>
 
+  <dialog id="captchaDialog" class="work-dialog captcha-dialog">
+    <div class="work-head">
+      <div>
+        <h3>超星风控验证码</h3>
+        <p id="captchaAccountName" class="muted"></p>
+      </div>
+      <button id="captchaClose" class="ghost small" type="button">关闭</button>
+    </div>
+    <p class="captcha-hint muted">
+      超星返回了「提示页面」（HTTP 202 + antispiderShowVerify.ac）。输入图片里的 4 位字符后，
+      被拦下的心跳/任务会在 1 分钟内自动继续；不输入也没关系，风控通常 1–2 分钟自己解除。
+    </p>
+    <div id="captchaList" class="captcha-list"></div>
+    <p id="captchaDialogMsg" class="msg"></p>
+    <div class="work-foot">
+      <span class="muted">每个域名一张验证码，只提交填写的那些。点图片可换一张。</span>
+      <button id="captchaSolve" class="primary" type="button">提交验证码</button>
+    </div>
+  </dialog>
+
   <footer>
     <span>仅用于自己的账号。账号密码或 Cookie 保存在本机 accounts.json（已加入 .gitignore），任务在服务端按真实观看时长累计。</span>
   </footer>
