@@ -20,6 +20,9 @@ type storedAccount struct {
 	Phone    string `json:"phone"`
 	Password string `json:"password,omitempty"`
 	Cookies  string `json:"cookies,omitempty"`
+	// Auth selects the credential used for the next login. Empty keeps the
+	// legacy behavior: cookies when present, otherwise the password.
+	Auth string `json:"auth,omitempty"`
 }
 
 // Account is one Chaoxing login plus its own job queue. All state is isolated
@@ -29,6 +32,9 @@ type Account struct {
 	Phone    string
 	Password string
 	Cookies  string
+	// Auth is the active credential: "password" or "cookie". Both values can
+	// be stored at the same time, so switching one does not erase the other.
+	Auth string
 
 	client  *cx.Client
 	manager *cx.Manager
@@ -38,23 +44,38 @@ type Account struct {
 	lastErr string
 }
 
-func newAccount(phone, password, cookies string) *Account {
+func newAccount(phone, password, cookies, auth string) *Account {
+	a := &Account{
+		Phone:   phone,
+		client:  cx.New(phone, ""),
+		manager: cx.NewManager(phone),
+		addedAt: time.Now(),
+	}
+	a.applyAuth(auth, password, cookies)
+	return a
+}
+
+// normalizeAuth picks a usable auth method. An explicit selection is honored
+// only when that credential exists; otherwise cookies win over passwords to
+// keep the legacy accounts.json behavior.
+func normalizeAuth(auth, password, cookies string) string {
+	switch auth {
+	case "cookie":
+		if cookies != "" {
+			return "cookie"
+		}
+	case "password":
+		if password != "" {
+			return "password"
+		}
+	}
 	if cookies != "" {
-		password = "" // cookie auth and password auth are exclusive
+		return "cookie"
 	}
-	client := cx.New(phone, password)
-	if cookies != "" {
-		// Parsing errors surface again on the first login attempt.
-		_ = client.SetCookieHeader(cookies)
+	if password != "" {
+		return "password"
 	}
-	return &Account{
-		Phone:    phone,
-		Password: password,
-		Cookies:  cookies,
-		client:   client,
-		manager:  cx.NewManager(phone),
-		addedAt:  time.Now(),
-	}
+	return ""
 }
 
 // login authenticates the account and remembers the last error for the UI.
@@ -84,22 +105,34 @@ func (a *Account) logout() {
 }
 
 func (a *Account) setPassword(password string) {
-	a.applyAuth(password, "")
+	a.applyAuth("password", password, "")
 }
 
-// applyAuth stores the selected login method and hands it to the client.
-// A non-empty cookie string always wins over a password.
-func (a *Account) applyAuth(password, cookies string) {
+// applyAuth updates the credentials and selects the active login method.
+// Empty arguments keep the existing value, so a cookie login no longer erases
+// a saved password (and vice versa).
+func (a *Account) applyAuth(auth, password, cookies string) {
 	a.mu.Lock()
-	if cookies != "" {
-		a.Cookies, a.Password = cookies, ""
-	} else {
-		a.Password, a.Cookies = password, ""
+	if password != "" {
+		a.Password = password
 	}
-	a.mu.Unlock()
 	if cookies != "" {
+		a.Cookies = cookies
+	}
+	a.Auth = normalizeAuth(auth, a.Password, a.Cookies)
+	active, pass, cook := a.Auth, a.Password, a.Cookies
+	a.mu.Unlock()
+	a.activate(active, pass, cook)
+}
+
+// activate hands the selected credential to the HTTP client. The client keeps
+// only one active auth method, while Account keeps both for persistence.
+func (a *Account) activate(auth, password, cookies string) {
+	switch auth {
+	case "cookie":
+		// Parsing errors surface again on the first login attempt.
 		_ = a.client.SetCookieHeader(cookies)
-	} else {
+	case "password":
 		a.client.SetCredentials(a.Phone, password)
 	}
 }
@@ -112,7 +145,7 @@ func (a *Account) useCookies(raw string, me *cx.Me) error {
 	header := a.client.CookieHeader()
 	a.mu.Lock()
 	a.Cookies = header
-	a.Password = ""
+	a.Auth = "cookie"
 	a.lastErr = ""
 	a.mu.Unlock()
 	return nil
@@ -130,16 +163,16 @@ func (a *Account) authState() (phone, password, cookies string) {
 	return a.Phone, a.Password, a.Cookies
 }
 
+func (a *Account) storedAuth() (phone, password, cookies, auth string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Phone, a.Password, a.Cookies, normalizeAuth(a.Auth, a.Password, a.Cookies)
+}
+
 func (a *Account) authKind() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	switch {
-	case a.Cookies != "":
-		return "cookie"
-	case a.Password != "":
-		return "password"
-	}
-	return ""
+	return normalizeAuth(a.Auth, a.Password, a.Cookies)
 }
 
 func (a *Account) view() AccountView {
@@ -226,18 +259,18 @@ func (h *Hub) seed() {
 				if sa.Phone == "" {
 					sa.Phone = cookieAccountID(sa.Cookies)
 				}
-				h.addLocked(sa.Phone, sa.Password, sa.Cookies)
+				h.addLocked(sa.Phone, sa.Password, sa.Cookies, sa.Auth)
 			}
 			return
 		}
 	}
 	// First run (or unreadable file): import accounts from the environment.
 	for _, sa := range parseAccountsEnv(os.Getenv("CX_ACCOUNTS")) {
-		h.addLocked(sa.Phone, sa.Password, "")
+		h.addLocked(sa.Phone, sa.Password, "", "password")
 	}
 	if len(h.accounts) == 0 {
 		if phone := strings.TrimSpace(os.Getenv("CX_PHONE")); phone != "" {
-			h.addLocked(phone, os.Getenv("CX_PASSWORD"), "")
+			h.addLocked(phone, os.Getenv("CX_PASSWORD"), "", "password")
 		}
 	}
 	if len(h.accounts) > 0 {
@@ -281,30 +314,32 @@ func cookieAccountID(raw string) string {
 	return "cookie-" + hex.EncodeToString(sum[:])[:10]
 }
 
-func (h *Hub) addLocked(phone, password, cookies string) *Account {
+func (h *Hub) addLocked(phone, password, cookies, auth string) *Account {
 	if a, ok := h.accounts[phone]; ok {
-		a.applyAuth(password, cookies)
+		a.applyAuth(auth, password, cookies)
 		return a
 	}
-	a := newAccount(phone, password, cookies)
+	a := newAccount(phone, password, cookies, auth)
 	h.accounts[phone] = a
 	h.order = append(h.order, phone)
 	return a
 }
 
-// Add inserts (or updates) a password account and persists the list.
+// Add inserts (or updates) a password account and persists the list. An
+// existing cookie session is kept as a fallback credential.
 func (h *Hub) Add(phone, password string) *Account {
 	h.mu.Lock()
-	a := h.addLocked(phone, password, "")
+	a := h.addLocked(phone, password, "", "password")
 	h.mu.Unlock()
 	_ = h.save()
 	return a
 }
 
 // AddCookies inserts (or updates) an account that logs in with browser cookies.
+// An existing password is kept as a fallback credential.
 func (h *Hub) AddCookies(phone, cookies string) *Account {
 	h.mu.Lock()
-	a := h.addLocked(phone, "", cookies)
+	a := h.addLocked(phone, "", cookies, "cookie")
 	h.mu.Unlock()
 	_ = h.save()
 	return a
@@ -429,8 +464,8 @@ func (h *Hub) save() error {
 	list := make([]storedAccount, 0, len(h.order))
 	for _, id := range h.order {
 		if a, ok := h.accounts[id]; ok {
-			phone, password, cookies := a.authState()
-			list = append(list, storedAccount{Phone: phone, Password: password, Cookies: cookies})
+			phone, password, cookies, auth := a.storedAuth()
+			list = append(list, storedAccount{Phone: phone, Password: password, Cookies: cookies, Auth: auth})
 		}
 	}
 	h.mu.RUnlock()

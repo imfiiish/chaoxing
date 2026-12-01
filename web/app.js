@@ -36,6 +36,20 @@ const STATUS_TEXT = {
   stopped: "已停止",
 };
 
+// A finished video/audio whose watch time is still clearly short. Chaoxing
+// completes task points at roughly 85% watch time, so anything above that is
+// treated as done. durationSeconds is parsed by the backend from the intro.
+const TOP_UP_BELOW_PERCENT = 85;
+
+function needsTopUp(v) {
+  if (!v || !v.finished) return false;
+  if (v.type !== "视频" && v.type !== "音频") return false;
+  const duration = Number(v.durationSeconds) || 0;
+  if (duration <= 0) return false;
+  const watched = Math.floor((Number(v.watchTime) || 0) / 1000);
+  return watched * 100 < duration * TOP_UP_BELOW_PERCENT;
+}
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -982,7 +996,7 @@ function bindTasksShell() {
     const batch = $("#allAccounts").checked;
     const n = Number($("#concurrency").value) || 4;
     const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
-    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点（视频 + 文档）？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，长视频会跑较久。\n并发越高越容易被风控。`)) return;
+    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点，以及已完成但观看时长不足的视频？\n\n每账号并发 ${n} 个任务；视频按真实观看时长累计，补时长会从 00:00 重看，可能跑较久。\n并发越高越容易被风控。`)) return;
     startJob({ chapterId: 0, jobIds: [], batch });
   };
   const refresh = $("#refreshDetail");
@@ -1426,8 +1440,9 @@ function renderDetail(summary) {
       const oneShot = isDoc || isLink;
       const kind = isLink ? "超链接" : "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
+      const short = needsTopUp(v);
       const badge = v.finished
-        ? '<span class="badge done">已完成</span>'
+        ? (short ? '<span class="badge pending">时长不足</span>' : '<span class="badge done">已完成</span>')
         : '<span class="badge pending">未完成</span>';
       const complete = v.completeTime && v.completeTime !== "-"
         ? ` · 完成于 ${v.completeTime}` : "";
@@ -1435,7 +1450,9 @@ function renderDetail(summary) {
         ? (v.finished ? `${kind}任务点已完成` : `${kind}任务点待完成`)
         : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看")) + complete;
       const action = v.finished
-        ? `<button class="tiny ghost" disabled>已完成</button>`
+        ? (short && !ended
+          ? `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">补时长</button>`
+          : `<button class="tiny ghost" disabled>已完成</button>`)
         : ended
           ? `<button class="tiny ghost" disabled>已结束</button>`
           : `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`;
@@ -1476,8 +1493,9 @@ function renderDetail(summary) {
     const others = (ch.others || []).map((v) => {
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
       const isBook = v.type === "图书";
+      const short = needsTopUp(v);
       const badge = v.finished
-        ? '<span class="badge done">已完成</span>'
+        ? (short ? '<span class="badge pending">时长不足</span>' : '<span class="badge done">已完成</span>')
         : '<span class="badge pending">未完成</span>';
       const meta = [
         v.intro || "",
@@ -1496,21 +1514,25 @@ function renderDetail(summary) {
         </div>
         <div class="actions">${badge} ${
           v.finished
-            ? '<button class="tiny ghost" disabled>已完成</button>'
+            ? (short && v.type === "音频" && !ended
+              ? `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">补时长</button>`
+              : '<button class="tiny ghost" disabled>已完成</button>')
             : (v.type === "音频" && !ended
               ? `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">刷这个</button>`
               : '<button class="tiny ghost" disabled>暂不支持自动刷</button>')
         }</div>
       </div>`;
     }).join("");
-    const allDone = ch.finished >= ch.total || !ch.total;
+    const shortCount = [...(ch.videos || []), ...(ch.others || [])].filter(needsTopUp).length;
+    const allDone = (ch.finished >= ch.total || !ch.total) && !shortCount;
     const workSub = ch.workTotal ? ` · 测验 ${ch.workFinished}/${ch.workTotal}` : "";
     const otherSub = ch.otherTotal ? ` · 其他 ${ch.otherFinished}/${ch.otherTotal}` : "";
+    const shortSub = shortCount ? ` · 时长不足 ${shortCount}` : "";
     return `<div class="chapter">
       <div class="chapter-head">
         <div>
           <div class="title">${esc(ch.combineName || ch.name)}</div>
-          <div class="sub">${ch.finished}/${ch.total} 个刷课任务点已完成${workSub}${otherSub}</div>
+          <div class="sub">${ch.finished}/${ch.total} 个刷课任务点已完成${workSub}${otherSub}${shortSub}</div>
         </div>
         <div class="row">
           <button class="tiny ghost" data-watch-chapter="${ch.id}" ${allDone || ended ? "disabled" : ""}>刷本章</button>

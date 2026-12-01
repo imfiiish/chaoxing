@@ -1058,21 +1058,25 @@ func (w *WorkScore) UnmarshalJSON(data []byte) error {
 }
 
 type VideoTask struct {
-	Name           string     `json:"name"`
-	Type           string     `json:"type"`
-	Status         string     `json:"status"`
-	Status0        *int       `json:"status0"`
-	Finished       bool       `json:"finished"`
-	Intro          string     `json:"intro"`
-	CompleteTime   string     `json:"completeTime"`
-	WatchTime      int64      `json:"watchTime"`     // milliseconds
-	WatchTimeText  string     `json:"watchTimeText"` // e.g. "1.0分钟"
-	Progress       float64    `json:"progress"`      // covered percentage (0-100)
-	ChapterID      int64      `json:"chapterId"`
-	JobID          string     `json:"jobId"`
-	WorkRelationID int64      `json:"workRelationId,omitempty"`
-	WorkLibraryID  string     `json:"workLibraryId,omitempty"`
-	WorkScore      *WorkScore `json:"workScore,omitempty"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Status   string `json:"status"`
+	Status0  *int   `json:"status0"`
+	Finished bool   `json:"finished"`
+	Intro    string `json:"intro"`
+	// DurationSeconds is the media duration parsed from Intro (e.g.
+	// "13.4分钟" -> 804). It lets the UI and bulk jobs spot finished
+	// videos whose watch time is still short. Zero means unknown.
+	DurationSeconds int        `json:"durationSeconds,omitempty"`
+	CompleteTime    string     `json:"completeTime"`
+	WatchTime       int64      `json:"watchTime"`     // milliseconds
+	WatchTimeText   string     `json:"watchTimeText"` // e.g. "1.0分钟"
+	Progress        float64    `json:"progress"`      // covered percentage (0-100)
+	ChapterID       int64      `json:"chapterId"`
+	JobID           string     `json:"jobId"`
+	WorkRelationID  int64      `json:"workRelationId,omitempty"`
+	WorkLibraryID   string     `json:"workLibraryId,omitempty"`
+	WorkScore       *WorkScore `json:"workScore,omitempty"`
 }
 
 type ChapterTasks struct {
@@ -1183,19 +1187,52 @@ type progressTask struct {
 	} `json:"list"`
 }
 
+var (
+	durationClockRe = regexp.MustCompile(`^\s*(?:(\d+):)?(\d{1,2}):(\d{2})\s*$`)
+	durationUnitRe  = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(小时|分钟|分|秒)`)
+)
+
+// parseDurationText turns the human-readable Intro field ("13.4分钟",
+// "1小时2分钟", "45:00") into seconds. Unknown text yields 0.
+func parseDurationText(s string) int {
+	if m := durationClockRe.FindStringSubmatch(s); m != nil {
+		h, _ := strconv.Atoi(m[1])
+		min, _ := strconv.Atoi(m[2])
+		sec, _ := strconv.Atoi(m[3])
+		return h*3600 + min*60 + sec
+	}
+	total := 0
+	for _, m := range durationUnitRe.FindAllStringSubmatch(s, -1) {
+		f, err := strconv.ParseFloat(m[1], 64)
+		if err != nil {
+			continue
+		}
+		switch m[2] {
+		case "小时":
+			total += int(f*3600 + 0.5)
+		case "分钟", "分":
+			total += int(f*60 + 0.5)
+		case "秒":
+			total += int(f + 0.5)
+		}
+	}
+	return total
+}
+
 func (t progressTask) videoTask(chapterID int64) VideoTask {
 	item := VideoTask{
-		Name:           t.Name,
-		Type:           t.Type,
-		Status:         t.Status,
-		Status0:        t.Status0,
-		Intro:          t.Intro,
-		CompleteTime:   t.CompleteTime,
-		ChapterID:      t.ChapterID,
-		JobID:          strOf(t.JobID),
-		WorkRelationID: t.WorkRelationID,
-		WorkLibraryID:  t.WorkLibraryID,
-		WorkScore:      t.WorkScore,
+		Name:            t.Name,
+		Type:            t.Type,
+		Status:          t.Status,
+		Status0:         t.Status0,
+		Intro:           t.Intro,
+		DurationSeconds: parseDurationText(t.Intro),
+		CompleteTime:    t.CompleteTime,
+		ChapterID:       t.ChapterID,
+		JobID:           strOf(t.JobID),
+		WorkRelationID:  t.WorkRelationID,
+		WorkLibraryID:   t.WorkLibraryID,
+		WorkScore:       t.WorkScore,
 	}
 	if item.ChapterID == 0 {
 		item.ChapterID = chapterID
@@ -1228,6 +1265,24 @@ func (t progressTask) videoTask(chapterID int64) VideoTask {
 func (c *Client) TaskPoints(courseID, clazzID, cpi int64) ([]ChapterTasks, error) {
 	chapters, _, err := c.TaskPointsCached(courseID, clazzID, cpi)
 	return chapters, err
+}
+
+// TaskWatchTime re-reads the progress API (bypassing the cache) and returns one
+// task point's latest watch time in milliseconds. Top-up runs use it to verify
+// that the server actually credited the replayed time.
+func (c *Client) TaskWatchTime(courseID, clazzID, cpi int64, jobID string) (watchTime int64, found bool, err error) {
+	chapters, err := c.taskPoints(courseID, clazzID, cpi)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, ch := range chapters {
+		for _, t := range ch.Tasks {
+			if t.JobID == jobID {
+				return t.WatchTime, true, nil
+			}
+		}
+	}
+	return 0, false, nil
 }
 
 // TaskPointsCached is TaskPoints with a short-lived cache. Recent results are
@@ -1543,7 +1598,6 @@ type Attachment struct {
 	IsPassed            *bool          `json:"isPassed"`
 	Mid                 string         `json:"mid"`
 	RT                  string         `json:"rt"`
-	FastForward         bool           `json:"fastForward"`
 	JToken              string         `json:"jtoken"`
 	Enc                 string         `json:"enc"`
 	PageNum             int            `json:"pageNum"`
@@ -1708,7 +1762,6 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		Mid:                 strOf(m["mid"]),
 		JToken:              strOf(m["jtoken"]),
 		Enc:                 strOf(m["enc"]),
-		FastForward:         true, // missing flag keeps the old optimistic behavior
 		Card:                card,
 		Property:            prop,
 	}
@@ -1734,9 +1787,6 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		}
 		if a.PageNum == 0 {
 			a.PageNum = int(int64Of(prop["pagenum"]))
-		}
-		if v, ok := prop["fastforward"]; ok {
-			a.FastForward = boolOf(v)
 		}
 	}
 	if a.Name == "" {

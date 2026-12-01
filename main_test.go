@@ -54,16 +54,16 @@ func TestCookieAccountID(t *testing.T) {
 }
 
 func TestAccountAuthSwitch(t *testing.T) {
-	a := newAccount("13800000000", "secret", "")
+	a := newAccount("13800000000", "secret", "", "password")
 	if got := a.authKind(); got != "password" {
 		t.Fatalf("auth = %q", got)
 	}
-	a.applyAuth("", "_uid=1; _d=2")
+	a.applyAuth("", "", "_uid=1; _d=2")
 	if got := a.authKind(); got != "cookie" {
 		t.Fatalf("auth = %q", got)
 	}
-	if _, password, cookies := a.authState(); password != "" || cookies == "" {
-		t.Fatalf("password=%q cookies=%q", password, cookies)
+	if _, password, cookies := a.authState(); password != "secret" || cookies == "" {
+		t.Fatalf("switching to cookie erased the password: password=%q cookies=%q", password, cookies)
 	}
 	me := &cx.Me{Name: "谢承晔", Phone: "13800000000"}
 	if err := a.useCookies(a.Cookies, me); err != nil {
@@ -73,17 +73,17 @@ func TestAccountAuthSwitch(t *testing.T) {
 	if v.Auth != "cookie" || !v.LoggedIn || v.Name != me.Name {
 		t.Fatalf("view = %+v", v)
 	}
-	// Switching back to a password clears the cookie session.
-	a.applyAuth("new-secret", "")
+	// Switching back to a password keeps the cookie as a fallback credential.
+	a.applyAuth("password", "new-secret", "")
 	if got := a.authKind(); got != "password" {
 		t.Fatalf("auth = %q", got)
 	}
-	if _, _, cookies := a.authState(); cookies != "" {
-		t.Fatalf("cookies = %q", cookies)
+	if _, password, cookies := a.authState(); password != "new-secret" || cookies == "" {
+		t.Fatalf("switching to password erased the cookie: password=%q cookies=%q", password, cookies)
 	}
 }
 
-func TestHubPersistsCookieAccounts(t *testing.T) {
+func TestHubPersistsBothCredentials(t *testing.T) {
 	dir := t.TempDir()
 	old, err := os.Getwd()
 	if err != nil {
@@ -98,31 +98,44 @@ func TestHubPersistsCookieAccounts(t *testing.T) {
 	t.Setenv("CX_PASSWORD", "")
 
 	h := NewHub()
+	h.Add("13800000000", "secret")
 	a := h.AddCookies("13800000000", "_uid=1; _d=2")
-	if err := a.useCookies("_uid=1; _d=2", &cx.Me{Phone: "13800000000", Name: "n"}); err != nil {
-		t.Fatal(err)
+	if _, password, cookies := a.authState(); password != "secret" || cookies == "" {
+		t.Fatalf("password=%q cookies=%q", password, cookies)
+	}
+	if got := a.authKind(); got != "cookie" {
+		t.Fatalf("auth = %q", got)
 	}
 	if err := h.save(); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(accountsFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), `"cookies"`) || strings.Contains(string(data), `"password": "secret"`) {
-		t.Fatalf("unexpected accounts.json: %s", data)
-	}
 
-	// Reload: the cookie session must come back without a password.
-	h2 := NewHub()
-	list := h2.List()
-	if len(list) != 1 {
-		t.Fatalf("accounts = %d", len(list))
+	checkFile := func(wantAuth, wantPassword string) {
+		t.Helper()
+		data, err := os.ReadFile(accountsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(data)
+		for _, want := range []string{`"cookies"`, `"password": "` + wantPassword + `"`, `"auth": "` + wantAuth + `"`} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("accounts.json missing %s:\n%s", want, s)
+			}
+		}
 	}
-	if got := list[0].authKind(); got != "cookie" {
+	checkFile("cookie", "secret")
+
+	// Reload and switch back to password: both credentials stay in the file.
+	h2 := NewHub()
+	a2 := h2.Add("13800000000", "new-secret")
+	if _, password, cookies := a2.authState(); password != "new-secret" || cookies == "" {
+		t.Fatalf("password=%q cookies=%q", password, cookies)
+	}
+	if got := a2.authKind(); got != "password" {
 		t.Fatalf("auth = %q", got)
 	}
-	if !list[0].client.HasCookies() {
-		t.Fatal("cookies were not restored")
+	if err := h2.save(); err != nil {
+		t.Fatal(err)
 	}
+	checkFile("password", "new-secret")
 }

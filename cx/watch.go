@@ -21,9 +21,14 @@ type VideoJob struct {
 	Duration    int    `json:"duration"`
 	PlayingTime int    `json:"playingTime"`
 	WatchTime   int64  `json:"watchTime"`
-	Status      string `json:"status"` // pending|running|done|skipped|failed|stopped
-	Passed      bool   `json:"passed"`
-	Message     string `json:"message"`
+	// TopUp marks a task point the server already counts as finished but
+	// whose watch time may still be short (for example because an older
+	// build completed it with isdrag=4). It is only set for explicitly
+	// requested videos, never for bulk runs.
+	TopUp   bool   `json:"topUp,omitempty"`
+	Status  string `json:"status"` // pending|running|done|skipped|failed|stopped
+	Passed  bool   `json:"passed"`
+	Message string `json:"message"`
 }
 
 type Job struct {
@@ -168,6 +173,9 @@ func isWatchableType(typ string) bool {
 const (
 	maxAccountConcurrency = 64
 	defaultConcurrency    = 4
+	// maxTopUpPasses bounds how many times a finished-but-short video is
+	// replayed while waiting for the server to credit watch time.
+	maxTopUpPasses = 3
 )
 
 // clampConcurrency bounds the per-job worker count. The UI offers
@@ -269,6 +277,20 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	return &snap, nil
 }
 
+func isMediaTaskType(typ string) bool {
+	return typ == "视频" || typ == "音频"
+}
+
+// needsTopUp reports whether a finished media task point still lacks watch
+// time. DurationSeconds comes from the progress card's Intro; when it is
+// unknown, only an explicit selection can trigger a top-up.
+func needsTopUp(t VideoTask) bool {
+	if t.DurationSeconds <= 0 {
+		return false
+	}
+	return watchShortfall(t.WatchTime, t.DurationSeconds) > 0
+}
+
 // buildVideoJobs selects the task points a watch job will process. Hyperlinks
 // are single-request task points like documents.
 func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
@@ -292,7 +314,7 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 			if len(wanted) > 0 && !wanted[t.JobID] {
 				continue
 			}
-			if len(wanted) == 0 && t.Finished {
+			if len(wanted) == 0 && t.Finished && !(isMediaTaskType(typ) && needsTopUp(t)) {
 				continue
 			}
 			if t.JobID == "" {
@@ -308,9 +330,18 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 				Status:      "pending",
 			}
 			if t.Finished {
-				v.Status = "skipped"
-				v.Passed = true
-				v.Message = "已完成"
+				// A finished task point can still show 0.0 minutes when it was
+				// completed by a "drag to the end" request. Explicitly picked
+				// videos are always checked; bulk chapter/course runs only
+				// include the ones whose watch time is visibly short.
+				if isMediaTaskType(typ) && (len(wanted) > 0 || needsTopUp(t)) {
+					v.TopUp = true
+					v.Message = "已完成，补观看时长"
+				} else {
+					v.Status = "skipped"
+					v.Passed = true
+					v.Message = "已完成"
+				}
 			}
 			videos = append(videos, v)
 		}
@@ -429,6 +460,30 @@ func shortName(s string) string {
 	return string(r[:22]) + "…"
 }
 
+// topUpBelowPercent is the watch-time ratio under which a finished task point
+// is considered genuinely short. Chaoxing flips a task point to "finished" once
+// the player reaches the end, and its watch-time counter normally lands around
+// 85-98% of the video; the last minute or two is not actually missing time.
+const topUpBelowPercent = 85
+
+// watchShortfall returns the seconds still missing when a finished video is
+// below topUpBelowPercent of its duration, or 0 when it is effectively done.
+// The progress API reports milliseconds and Intro rounds to 0.1 minute, so the
+// ratio is compared using whole seconds.
+func watchShortfall(watchTimeMs int64, duration int) int {
+	if duration <= 0 {
+		return 0
+	}
+	seen := int(watchTimeMs / 1000)
+	if seen < 0 {
+		seen = 0
+	}
+	if seen*100 >= duration*topUpBelowPercent {
+		return 0
+	}
+	return duration - seen
+}
+
 func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
 	select {
 	case sem <- struct{}{}:
@@ -461,9 +516,6 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	if att == nil || att.ObjectID == "" {
 		return false, errors.New("未找到视频资源（可能需要在学习页手动打开）")
 	}
-	if att.Passed() {
-		return true, nil
-	}
 
 	var st *VideoStatus
 	if v.Type == "音频" {
@@ -485,6 +537,15 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	v.Duration = duration
 	job.mu.Unlock()
 
+	// A task point can be "passed" while its watch time is still 0.0 minutes
+	// (the server only accumulates real heartbeat time). Such points are
+	// re-watched from the beginning instead of being skipped.
+	alreadyPassed := att.Passed() || v.TopUp
+	missing := watchShortfall(v.WatchTime, duration)
+	if alreadyPassed && missing == 0 {
+		return true, nil
+	}
+
 	me, err := c.Me()
 	if err != nil {
 		return false, err
@@ -495,7 +556,12 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		userID = me.UID
 	}
 	start := int(att.PlayTime / 1000)
-	if start < 0 || start >= duration-2 {
+	if alreadyPassed {
+		// Always replay from 00:00. The server remembers the furthest play
+		// position, and heartbeats behind it earn no watch time, so resuming
+		// near the gap can silently credit nothing.
+		start = 0
+	} else if start < 0 || start >= duration-2 {
 		start = 0
 	}
 	// If resuming near the end would not leave enough wall-clock time for the
@@ -515,6 +581,10 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 	job.mu.Lock()
 	v.PlayingTime = start
 	job.mu.Unlock()
+	if alreadyPassed {
+		logf("  已完成但观看时长不足（%s / %s），从 %s 补看",
+			mmss(int(v.WatchTime/1000)), mmss(duration), mmss(start))
+	}
 	logf("  时长 %s，从 %s 开始", mmss(duration), mmss(start))
 
 	pt := start
@@ -547,28 +617,11 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		base.DType = "Audio"
 	}
 
-	// Some videos accept a single "drag to the end" event as completed.
-	// It costs one request and often finishes short videos instantly. When
-	// the attachment says fast-forward is disabled, skip the attempt: the
-	// server rejects it and it only wastes a request.
-	if att.FastForward {
-		fast := base
-		fast.PlayingTime = duration
-		fast.IsDrag = 4
-		if res, ferr := c.SendVideoLog(fast); ferr == nil {
-			if res.IsPassed {
-				logf("  瞬间完成（isdrag=4）")
-				return true, nil
-			}
-			logf("  瞬间完成未通过，改为正常观看")
-		} else {
-			logf("  瞬间完成尝试失败：%v", ferr)
-		}
-	} else {
-		logf("  该视频不允许快进，跳过瞬间完成尝试")
-	}
-
+	// Never "drag to the end" (isdrag=4): the server may mark the task point
+	// passed while watchTime stays 0, which shows up as "0.0 分钟 · 已完成".
+	// Only real heartbeats accumulate watch time.
 	stuckAtEnd := 0
+	topUpPasses := 0
 	for {
 		if ctx.Err() != nil {
 			return false, context.Canceled
@@ -583,7 +636,7 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		job.mu.Lock()
 		v.PlayingTime = pt
 		job.mu.Unlock()
-		if res.IsPassed {
+		if res.IsPassed && !alreadyPassed {
 			return true, nil
 		}
 		if res.HasJobLimit {
@@ -597,6 +650,58 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 			continue
 		}
 		if pt >= duration {
+			if alreadyPassed {
+				// Replaying is not enough: the server credits watch time at
+				// its own pace, so verify and run another pass if needed.
+				if !sleepCtx(ctx, 6*time.Second) {
+					return false, context.Canceled
+				}
+				latest, found, verr := c.TaskWatchTime(course.CourseID, course.ClazzID, course.Cpi, v.JobID)
+				if verr != nil {
+					logf("  无法确认观看时长（%v），按已上报处理", verr)
+					return true, nil
+				}
+				if !found {
+					return true, nil
+				}
+				job.mu.Lock()
+				v.WatchTime = latest
+				job.mu.Unlock()
+				if watchShortfall(latest, duration) == 0 {
+					return true, nil
+				}
+				if topUpPasses+1 >= maxTopUpPasses {
+					// The progress API can lag minutes behind the heartbeat
+					// stream, so poll a little before reporting failure.
+					for attempt := 0; attempt < 3; attempt++ {
+						if !sleepCtx(ctx, 20*time.Second) {
+							return false, context.Canceled
+						}
+						polled, ok, perr := c.TaskWatchTime(course.CourseID, course.ClazzID, course.Cpi, v.JobID)
+						if perr != nil || !ok {
+							break
+						}
+						latest = polled
+						job.mu.Lock()
+						v.WatchTime = latest
+						job.mu.Unlock()
+						if watchShortfall(latest, duration) == 0 {
+							return true, nil
+						}
+					}
+					return false, fmt.Errorf("补看后观看时长仍不足（%s / %s），可稍后重试",
+						mmss(int(latest/1000)), mmss(duration))
+				}
+				topUpPasses++
+				logf("  观看时长仍不足（%s / %s），重新补看（%d/%d）",
+					mmss(int(latest/1000)), mmss(duration), topUpPasses+1, maxTopUpPasses)
+				pt = 0
+				drag = 3
+				if !sleepCtx(ctx, 2*time.Second) {
+					return false, context.Canceled
+				}
+				continue
+			}
 			stuckAtEnd++
 			if stuckAtEnd >= 10 {
 				return false, nil

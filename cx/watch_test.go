@@ -111,3 +111,52 @@ func TestBuildVideoJobsIncludesHyperlinks(t *testing.T) {
 		t.Fatalf("wanted link = %+v", jobs)
 	}
 }
+
+func TestBuildVideoJobsTopUpForFinishedVideos(t *testing.T) {
+	tasks := []ChapterTasks{{ID: 1, CombineName: "ch1", Tasks: []VideoTask{
+		{Type: "视频", JobID: "short", Finished: true, WatchTime: 0, DurationSeconds: 600},
+		{Type: "视频", JobID: "natural", Finished: true, WatchTime: 522000, DurationSeconds: 600},
+		{Type: "视频", JobID: "full", Finished: true, WatchTime: 600000, DurationSeconds: 600},
+		{Type: "视频", JobID: "unknown", Finished: true, WatchTime: 0},
+		{Type: "视频", JobID: "pending", WatchTime: 0, DurationSeconds: 600},
+	}}}
+
+	// Bulk runs include finished videos only when the duration is known and
+	// the watch time is genuinely short (< 85%, not a natural completion).
+	jobs := buildVideoJobs(tasks, WatchOptions{})
+	if len(jobs) != 2 || jobs[0].JobID != "short" || !jobs[0].TopUp || jobs[1].JobID != "pending" {
+		t.Fatalf("bulk jobs = %+v", jobs)
+	}
+
+	// An explicitly requested finished video is always checked, even when the
+	// duration is unknown or the watch time already looks complete.
+	for _, id := range []string{"short", "natural", "full", "unknown"} {
+		jobs := buildVideoJobs(tasks, WatchOptions{JobIDs: []string{id}})
+		if len(jobs) != 1 || jobs[0].Status != "pending" || !jobs[0].TopUp {
+			t.Fatalf("top-up job %s = %+v", id, jobs)
+		}
+	}
+}
+
+func TestWatchShortfall(t *testing.T) {
+	cases := []struct {
+		watchMs  int64
+		duration int
+		want     int
+	}{
+		{0, 802, 802},
+		{426945, 744, 318},
+		{632000, 744, 112}, // just below 85%
+		{633000, 744, 0},   // just above 85%: natural completion
+		{744000, 744, 0},
+		{741000, 744, 0}, // 99.6%, effectively complete
+		{522000, 600, 0}, // 87%: natural completion
+		{0, 0, 0},
+		{-5000, 100, 100},
+	}
+	for _, c := range cases {
+		if got := watchShortfall(c.watchMs, c.duration); got != c.want {
+			t.Fatalf("watchShortfall(%d, %d) = %d, want %d", c.watchMs, c.duration, got, c.want)
+		}
+	}
+}

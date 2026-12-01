@@ -50,28 +50,6 @@ func TestNormalizeDocumentAttachment(t *testing.T) {
 	}
 }
 
-func TestNormalizeVideoFastForward(t *testing.T) {
-	raw := map[string]any{
-		"type":     "video",
-		"jobid":    "1726625726815577",
-		"objectId": "87f39157f14ae05e54700a30b2cf69e8",
-		"property": map[string]any{
-			"name":        "压花艺术的定义及特点.mp4",
-			"objectid":    "87f39157f14ae05e54700a30b2cf69e8",
-			"fastforward": "false",
-		},
-	}
-	if att := normalizeAttachment(raw, 0); att.FastForward {
-		t.Fatal("fastforward=false should disable instant-complete attempt")
-	}
-
-	// Missing flag keeps the previous optimistic behavior.
-	delete(raw["property"].(map[string]any), "fastforward")
-	if att := normalizeAttachment(raw, 0); !att.FastForward {
-		t.Fatal("missing fastforward flag should default to true")
-	}
-}
-
 func TestProgressTaskWorkFields(t *testing.T) {
 	raw := `{
 		"no": "任务点7",
@@ -348,5 +326,23 @@ func TestVideoLogQueryAudioOmitsDurationFields(t *testing.T) {
 	}
 	if q.Get("enc") == "" {
 		t.Fatal("enc missing")
+	}
+}
+
+func TestParseDurationText(t *testing.T) {
+	cases := map[string]int{
+		"13.4分钟":  804,
+		"2分钟":     120,
+		"1小时2分钟":  3720,
+		"2分钟30秒":  150,
+		"45:00":   2700,
+		"1:02:03": 3723,
+		"2题":      0,
+		"":        0,
+	}
+	for in, want := range cases {
+		if got := parseDurationText(in); got != want {
+			t.Fatalf("parseDurationText(%q) = %d, want %d", in, got, want)
+		}
 	}
 }
