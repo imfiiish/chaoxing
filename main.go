@@ -41,6 +41,7 @@ func main() {
 
 	mux.HandleFunc("GET /api/accounts", handleAccounts)
 	mux.HandleFunc("POST /api/accounts", handleAddAccount)
+	mux.HandleFunc("POST /api/accounts/sms", handleAddSMSAccount)
 	mux.HandleFunc("DELETE /api/accounts/{id}", handleDeleteAccount)
 	mux.HandleFunc("POST /api/accounts/{id}/login", handleAccountLogin)
 	mux.HandleFunc("POST /api/accounts/{id}/relogin", handleAccountLogin)
@@ -136,6 +137,45 @@ func handleAddAccount(w http.ResponseWriter, r *http.Request) {
 		"account": view,
 		"error":   view.Error,
 	})
+}
+
+// handleAddSMSAccount logs in with a phone number and an SMS code obtained on
+// Chaoxing's official login page, then persists the resulting session as cookie
+// auth because the code itself cannot be reused for a later re-login.
+func handleAddSMSAccount(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Phone       string `json:"phone"`
+		Code        string `json:"code"`
+		CountryCode string `json:"countryCode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	req.Phone = strings.TrimSpace(req.Phone)
+	req.Code = strings.TrimSpace(req.Code)
+	if req.Phone == "" || req.Code == "" {
+		writeErr(w, 400, "请输入手机号和短信验证码")
+		return
+	}
+	probe := cx.New(req.Phone, "")
+	me, err := probe.LoginWithSMSCode(req.Phone, req.Code, req.CountryCode)
+	if err != nil {
+		writeErr(w, 401, err.Error())
+		return
+	}
+	cookies, err := probe.ExportCookieHeader()
+	if err != nil {
+		writeErr(w, 500, "登录成功，但无法保存会话："+err.Error())
+		return
+	}
+	acct := hub.AddCookies(req.Phone, cookies)
+	if err := acct.useCookies(cookies, me); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = hub.save()
+	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
 }
 
 // addCookieAccount validates pasted cookies with a throwaway client, derives

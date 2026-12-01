@@ -49,6 +49,14 @@ const (
 
 var aesKey = []byte("u2oh6Vu^HWe4_AES")
 
+// Endpoints of the phone/SMS-code login. They are variables so tests can point
+// them at an httptest server; production always talks to passport2/sso.
+var (
+	smsLoginPage = passport + "/login?loginType=2&newversion=true&fid=-1&refer=https%3A%2F%2Fwww.chaoxing.com%2F"
+	smsLoginURL  = passport + "/fanyaloginbycode"
+	userLoginURL = "https://sso.chaoxing.com/apis/login/userLogin4Uname.do"
+)
+
 // ErrAuth means the user has to log in again.
 var ErrAuth = errors.New("需要重新登录")
 
@@ -366,8 +374,100 @@ func (c *Client) Login(force bool) (*Me, error) {
 	return me, nil
 }
 
+// LoginWithSMSCode logs in with a phone number and the SMS code Chaoxing sent
+// after the user passed its captcha on the official login page. The code is
+// one-time: callers that need a durable session should persist
+// ExportCookieHeader and use it as cookie auth.
+func (c *Client) LoginWithSMSCode(phone, code, countryCode string) (*Me, error) {
+	phone = strings.TrimSpace(phone)
+	code = strings.TrimSpace(code)
+	countryCode = strings.TrimSpace(countryCode)
+	if phone == "" {
+		return nil, errors.New("请输入手机号")
+	}
+	if code == "" {
+		return nil, errors.New("请输入短信验证码")
+	}
+	if countryCode == "" {
+		countryCode = "86"
+	}
+	encoded, err := aesEncrypt(code)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logout = false
+	c.me = nil
+	c.loggedAt = time.Time{}
+	c.resetSession()
+
+	// The SMS page installs the passport session cookies the code POST needs.
+	if _, _, err := c.raw(http.MethodGet, smsLoginPage, nil, nil, ""); err != nil {
+		return nil, err
+	}
+	form := url.Values{
+		"fid":               {"-1"},
+		"uname":             {phone},
+		"verCode":           {encoded},
+		"refer":             {"https%3A%2F%2Fwww.chaoxing.com%2F"},
+		"doubleFactorLogin": {"0"},
+		"independentNameId": {"0"},
+		"countrycode":       {countryCode},
+	}
+	resp, body, err := c.raw(http.MethodPost, smsLoginURL, nil, form, smsLoginPage)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		return nil, newHTTPError(resp, smsLoginURL, body)
+	}
+	var payload struct {
+		Status                any    `json:"status"`
+		Msg                   string `json:"msg"`
+		Msg2                  string `json:"msg2"`
+		ContainTwoFactorLogin any    `json:"containTwoFactorLogin"`
+	}
+	if err := DecodeJSON(body, &payload); err != nil {
+		return nil, fmt.Errorf("验证码登录接口返回异常: %.200s", string(body))
+	}
+	if boolOf(payload.ContainTwoFactorLogin) {
+		return nil, errors.New("该账号启用了二次验证，请改用浏览器 Cookie 登录")
+	}
+	if !boolOf(payload.Status) {
+		msg := payload.Msg2
+		if msg == "" {
+			msg = payload.Msg
+		}
+		if msg == "" {
+			msg = "验证码登录失败，请检查手机号和验证码"
+		}
+		return nil, errors.New(msg)
+	}
+	me, err := c.loadMe()
+	if err != nil {
+		return nil, err
+	}
+	c.Phone = phone
+	c.Password = ""
+	c.me = me
+	c.loggedAt = time.Now()
+	// The code cannot be reused, so make the resulting session available as
+	// cookie auth too. Callers that persist it can use ExportCookieHeader.
+	if header, herr := c.ExportCookieHeader(); herr == nil {
+		if cookies, perr := parseCookieHeader(header); perr == nil {
+			c.cookiesMu.Lock()
+			c.cookies = cookies
+			c.cookieHeader = cookieHeaderOf(cookies)
+			c.cookiesMu.Unlock()
+		}
+	}
+	return me, nil
+}
+
 func (c *Client) loadMe() (*Me, error) {
-	_, body, err := c.rawWith(http.MethodGet, "https://sso.chaoxing.com/apis/login/userLogin4Uname.do", nil, nil, "", true)
+	_, body, err := c.rawWith(http.MethodGet, userLoginURL, nil, nil, "", true)
 	if err != nil {
 		return nil, err
 	}

@@ -593,6 +593,39 @@ async function addAccount(ev) {
   }
 }
 
+async function addSMSAccount(ev) {
+  ev.preventDefault();
+  const phone = $("#smsPhone").value.trim();
+  const code = $("#smsCode").value.trim();
+  const msg = $("#smsMsg");
+  if (!phone || !code) {
+    msg.className = "msg bad";
+    msg.textContent = "请输入手机号和短信验证码";
+    return;
+  }
+  const btn = $("#smsLoginBtn");
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在用验证码登录…";
+  try {
+    const data = await api("/api/accounts/sms", {
+      method: "POST",
+      body: JSON.stringify({ phone, code }),
+    });
+    const acc = data.account || {};
+    msg.className = "msg good";
+    msg.textContent = `已添加并登录：${acc.name || acc.phone || phone}`;
+    $("#smsCode").value = "";
+    await refreshAccounts();
+    await openAccount(acc.id || phone);
+  } catch (e) {
+    msg.className = "msg bad";
+    msg.textContent = "验证码登录失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function addCookieAccount(ev) {
   ev.preventDefault();
   const cookies = $("#newCookies").value.trim();
@@ -1916,6 +1949,12 @@ function renderJobs() {
 
 function bindEvents() {
   $("#addAccountForm").addEventListener("submit", addAccount);
+  $("#smsAccountForm").addEventListener("submit", addSMSAccount);
+  $("#smsAdd").addEventListener("toggle", (ev) => {
+    if (ev.target.open && !$("#smsPhone").value) {
+      $("#smsPhone").value = $("#newPhone").value.trim();
+    }
+  });
   $("#cookieAccountForm").addEventListener("submit", addCookieAccount);
   $("#cookieClose").onclick = closeCookieDialog;
   $("#cookieSave").onclick = saveCookie;

@@ -205,6 +205,51 @@ func (c *Client) AdoptCookies(raw string, me *Me) error {
 	return nil
 }
 
+// sessionCookieURLs are queried when exporting a server-created session. Most
+// auth cookies are set for .chaoxing.com, but each service may add its own
+// (route/JSESSIONID), so collect from every host the dashboard talks to.
+var sessionCookieURLs = []string{
+	passport,
+	"https://passport2-api.chaoxing.com/",
+	"https://sso.chaoxing.com/",
+	moocAPI,
+	mooc1,
+	mooc2ans,
+	stat,
+	"https://i.chaoxing.com/",
+	"https://www.chaoxing.com/",
+	"https://mobilelearn.chaoxing.com/",
+}
+
+// ExportCookieHeader serializes the cookies the server set during the current
+// session, so a one-time login (phone + SMS code) can be persisted as cookie
+// auth. Pasted bootstrap cookies are included through the cookie store.
+func (c *Client) ExportCookieHeader() (string, error) {
+	jar := c.httpClient().Jar
+	if jar == nil {
+		return "", errors.New("当前会话没有 Cookie jar")
+	}
+	seen := make(map[string]bool)
+	var out []*http.Cookie
+	for _, raw := range sessionCookieURLs {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		for _, ck := range jar.Cookies(u) {
+			if ck.Name == "" || strings.TrimSpace(ck.Value) == "" || seen[ck.Name] {
+				continue
+			}
+			seen[ck.Name] = true
+			out = append(out, &http.Cookie{Name: ck.Name, Value: ck.Value})
+		}
+	}
+	if len(out) == 0 {
+		return "", errors.New("当前会话没有可保存的 Cookie")
+	}
+	return cookieHeaderOf(out), nil
+}
+
 // CookieHeader returns the normalized pasted Cookie header (for persistence).
 // It never contains cookies set by the server during the session.
 func (c *Client) CookieHeader() string {

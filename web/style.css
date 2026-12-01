@@ -297,6 +297,7 @@ footer {
 .cookie-add { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 .cookie-add summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .cookie-add .add-form { margin-top: 10px; }
+.cookie-add > p.muted { margin-top: 8px; font-size: 12px; line-height: 1.5; }
 .cookie-dialog .cookie-hint { padding: 10px 20px 0; font-size: 12px; }
 .cookie-dialog .cookie-hint code { color: var(--text); }
 .cookie-dialog .cookie-body { padding: 12px 20px; }

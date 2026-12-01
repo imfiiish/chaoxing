@@ -17,8 +17,9 @@ cd chaoxing
 打开 <http://localhost:8090>：
 
 1. 在 **账号管理** 里输入手机号 / 密码，点 **添加并登录**；可以添加任意多个账号
-   - 密码登录被图形验证码 / 二次验证拦住时，展开 **用浏览器 Cookie 登录**，
-     粘贴浏览器里 `chaoxing.com` 请求的整段 Cookie 即可（手机号可留空自动识别）
+   - 密码登录被图形验证码 / 二次验证拦住时，可以展开 **手机验证码登录**：
+     先在超星官方页面获取短信验证码，再回到控制台填写手机号和验证码
+   - 也可以展开 **用浏览器 Cookie 登录**，粘贴浏览器里 `chaoxing.com` 请求的整段 Cookie（手机号可留空自动识别）
    - 已有账号的卡片上点 **Cookie** 可以随时替换过期会话
 2. 每个账号卡片会显示登录状态、头像、运行中任务数
 3. 点账号卡片 / **查看课程** → 选择课程 → **查看任务点**
@@ -51,6 +52,10 @@ cd chaoxing
 不再保存密码。用网页添加时会先校验 Cookie，并把识别到的手机号一起存下来；
 手写的文件如果只有 `cookies`，账号 ID 会退化为 `cookie-<uid>`。
 
+手机验证码登录成功后，控制台会把这次会话导出成 `cookies` 保存（短信验证码
+不能重复使用，无法像密码那样下次自动重登）。Cookie 过期后重新用验证码
+登录一次，或在账号卡片上粘贴新的浏览器 Cookie 即可。
+
 > Cookie 等同于登录凭证。抓取方法：浏览器开发者工具 → Network → 任意
 > `chaoxing.com` 请求 → Request Headers → 复制整段 `Cookie`。需要包含登录态
 > （常见为 `_uid`、`_d`、`UID`、`uf`、`fid`、`_tid`）；有效期跟浏览器会话一致，
@@ -61,6 +66,7 @@ cd chaoxing
 | 功能 | 说明 |
 | --- | --- |
 | 多账号管理 | 添加 / 删除 / 重新登录 / 退出，账号持久化到 `accounts.json` |
+| 手机验证码登录 | 密码登录被图形验证码拦住时，可在官方页面获取短信验证码，用手机号 + 验证码登录；登录后会话自动保存为 Cookie |
 | Cookie 登录 | 密码登录被验证码拦截时，可粘贴浏览器 Cookie 登录；Cookie 失效后可在账号卡片上一键替换，也支持手写进 `accounts.json` |
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
@@ -223,6 +229,7 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/status` | 全局统计（账号数 / 已登录 / 运行中） |
 | GET | `/api/accounts` | 账号列表 + 统计 |
 | POST | `/api/accounts` | `{"phone","password"}` 添加账号并登录 |
+| POST | `/api/accounts/sms` | `{"phone","code","countryCode?"}` 用手机验证码登录并保存会话 Cookie |
 | DELETE | `/api/accounts/{id}` | 删除账号并停止其任务 |
 | POST | `/api/accounts/{id}/login` | 重新登录 |
 | POST | `/api/accounts/{id}/relogin` | 强制重新登录 |
@@ -335,6 +342,7 @@ curl -X POST localhost:8090/api/accounts/13800000000/jobs \
 | 数据 | 接口 |
 | --- | --- |
 | 登录 | `POST passport2.chaoxing.com/fanyalogin`（AES-128-CBC，key/iv `u2oh6Vu^HWe4_AES`） |
+| 验证码登录 | `POST passport2.chaoxing.com/fanyaloginbycode`（`uname` 手机号，`verCode` 为 AES 加密后的验证码） |
 | 用户 | `GET sso.chaoxing.com/apis/login/userLogin4Uname.do` |
 | 课程 | `GET mooc1-api.chaoxing.com/mycourse/backclazzdata` |
 | 学习页上下文 | `GET stat2-ans.chaoxing.com/study-data/index` |
