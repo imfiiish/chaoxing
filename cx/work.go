@@ -16,9 +16,10 @@ import (
 
 // WorkOption is one choice in a chapter quiz/assignment.
 type WorkOption struct {
-	Value string `json:"value"`           // value submitted to the server (letter or true/false)
-	Label string `json:"label,omitempty"` // visible option label (A/B/C/D)
-	Text  string `json:"text"`
+	Value    string `json:"value"`           // value submitted to the server (letter or true/false)
+	Label    string `json:"label,omitempty"` // visible option label (A/B/C/D)
+	Text     string `json:"text"`
+	Selected bool   `json:"-"` // marked "checked" by the server (saved draft answer)
 }
 
 // WorkQuestion is one parsed question from a chapter quiz/assignment page.

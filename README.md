@@ -90,8 +90,9 @@ cd chaoxing
 | 独立会话 | 每个账号独立 Cookie jar、独立登录态，互不干扰 |
 | 并行任务 | 每个账号独立任务队列 + 独立并发池，可同时对多个账号执行任务 |
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
-| 课程右栏 | 点开课程弹出右侧抽屉，分「概览 / 任务点 / 作业 / 考试 / 章节测验 / 签到 / 互动」7 个标签，按需加载 |
+| 课程右栏 | 点开课程弹出右侧抽屉，分「概览 / 任务点 / 作业 / 考试 / 章节测验 / 签到 / 互动」7 个标签，按需加载；作业标签可直接打开课程级作业 |
 | 章节测验作答 | 单独列出章节测验 / 作业，显示状态与得分；可在线读题、手动选择答案并提交判分（不猜答案） |
+| 课程作业作答 | 作业标签里的课程级作业（`chapterId=0`、无 jobid）也能在线读题、作答并提交；读取走手机 work 模块，一页一题，每题一个独立会话 |
 | 反爬字体解码 | 章节测验的题目文字用子集字体混淆，服务端按字形比对自动还原成明文，可直接阅读 / 复制 / 交给 AI |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
 | 成绩 / 学习时长 | 概览显示综合成绩、考核权重、各板块得分、班级平均、排名、作业加权明细；任务点页显示音视频累计观看 / 总时长、阅读累计 / 要求时长 |
@@ -266,7 +267,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=&page=` | 视频 / 文档任务点（每页 4 个上游页）+ 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/overview?cpi=` | 课程概览（stat2 学习记录 + 待办） |
-| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works?cpi=` | 作业列表 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works?cpi=` | 作业列表（stat2 统计接口） |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works?cpi=` | 作业列表 + `openable`（能否在控制台打开） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams?cpi=` | 考试列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/chapter-exams?cpi=` | 章节测验列表（含得分） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/signs?cpi=` | 签到统计 + 每次签到记录 |
@@ -274,6 +276,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/attachments?cpi=&chapterId=` | 章节资源（调试） |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | 读取测验题目（反爬字体自动解码，失败则回退原字体渲染） |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"题目id":"A"}}` 提交测验 |
+| GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}?cpi=` | 读取课程级作业（一页一题全部读完） |
+| POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}/submit?cpi=` | `{"answers":{"题目id":"A"}}` 提交课程级作业 |
 | POST | `/api/accounts/{id}/jobs` | 为该账号启动刷课任务 |
 | GET | `/api/jobs` | 所有账号的任务 |
 | GET | `/api/jobs/{id}` | 单个任务 |
@@ -360,6 +364,26 @@ curl -X POST localhost:8090/api/accounts/13800000000/jobs \
   `label`（A/B/C/D），提交时始终使用 `data`。
 - **不猜答案。** 需要验证码（`validate status=2`）时会明确报错。
 - 题目中的图片/公式目前只保留文字，可能显示不完整。
+
+### 课程级作业（作业标签）
+
+- 进度接口里 `chapterId=0`、没有 `jobid` 的作业（`work-stastics/stu-works` 的
+  `wrId` + 32 位 `workId`）打不开章节测验入口：`doHomeWorkNew` / `api/work`
+  对它们一律返回 403「您没有权限访问这个页面」。它们只能走手机 work 模块：
+  `work/stu-work`（列表，链接带 `enc_task`）→ `android/mtaskmsgspecial`
+  （302 到 `work/phone/task-work`）→ `work/phone/doHomeWork`（一页一题，
+  `index` 从 0 到 n-1）→ `work/phone/doNormalHomeWorkSubmit`（`tempSave=true`
+  保存单题，`tempSave=false` 交卷并返回 `stuStatus`）。
+- 手机模块把「当前第几题」记在**服务端会话**里（`jrose` Cookie）：一个会话只有
+  第一次请求认 `index`，之后 `index=1..n` 都会返回第一题。所以读题时每页都用
+  一个临时 Client（共享登录 Cookie、去掉 `jrose`）各开一个会话；保存/交卷同理，
+  每次 POST 用独立会话，不依赖会话里的题号。
+- 题目结构：`h2.titType` → 题型与题号；`div.ans-cc` → 题干；
+  单选 `<span data="answer{id}" orichoice="A">` + `<div id="A">`；
+  多选 `class="dxcheck"`（提交字段是 `answers{id}`，不是 `answer{id}`）；
+  判断 `data="true|false"` + `aria-label="A.对"`。
+- 第一次读取一份没打开过的作业时，服务端会创建一条空答题记录（状态 8 未查看
+  → 6 已保存）；读取本身不写答案，提交时才逐题 `tempSave=true` 并交卷。
 
 ## 数据来源
 

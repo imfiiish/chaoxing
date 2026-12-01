@@ -860,7 +860,7 @@ function drawerTabURL(tab, c, force = false) {
   switch (tab) {
     case "overview": return `${base}/overview?${q}`;
     case "tasks": return `${base}/videos?${q}&page=${state.drawer.taskPage || 1}`;
-    case "works": return `${base}/works?${q}`;
+    case "works": return `${base}/course-works?${q}`;
     case "exams": return `${base}/exams?${q}`;
     case "chapterExams": return `${base}/chapter-exams?${q}`;
     case "signs": return `${base}/signs?${q}`;
@@ -1252,22 +1252,36 @@ function paintOverviewTab(data) {
 
 function paintWorks(data) {
   const items = data.items || [];
-  $("#drawerBody").innerHTML = items.length
-    ? `<div class="data-table"><table>
-      <thead><tr><th>作业名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>提交</th><th>状态</th></tr></thead>
-      <tbody>${items.map((w) => {
-        const end = w.endTime || fmtDateTime(w.endTimeLong);
-        return `<tr>
-        <td>${esc(w.title || "")}</td>
-        <td class="muted">${esc(w.startTime || "—")}</td>
-        <td>${esc(end || "—")}</td>
-        <td class="num">${esc(num(w.totalScore, "-"))}</td>
-        <td class="num">${esc(num(w.questionNum, "-"))}</td>
-        <td class="muted">${esc(w.markPerson || "—")}</td>
-        <td class="muted">${esc(w.submitTime || "—")}</td>
-        <td><span class="pill ${/已|完成/.test(w.statusStr || "") ? "good" : ""}">${esc(w.statusStr || "—")}</span></td>
-      </tr>`; }).join("")}</tbody></table></div>`
-    : emptyBox("暂无作业");
+  if (!items.length) {
+    $("#drawerBody").innerHTML = emptyBox("暂无作业");
+    return;
+  }
+  $("#drawerBody").innerHTML = `<div class="data-table"><table>
+    <thead><tr><th>作业名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>提交</th><th>状态</th><th></th></tr></thead>
+    <tbody>${items.map((w, i) => {
+      const end = w.endTime || fmtDateTime(w.endTimeLong);
+      // Course-level assignments have no chapter/jobid, so they are opened
+      // through the phone work module instead of the chapter quiz dialog.
+      const action = w.openable
+        ? `<button class="tiny primary" type="button" data-cwork="${i}">打开</button>`
+        : `<span class="muted">—</span>`;
+      return `<tr>
+      <td>${esc(w.title || "")}</td>
+      <td class="muted">${esc(w.startTime || "—")}</td>
+      <td>${esc(end || "—")}</td>
+      <td class="num">${esc(num(w.totalScore, "-"))}</td>
+      <td class="num">${esc(num(w.questionNum, "-"))}</td>
+      <td class="muted">${esc(w.markPerson || "—")}</td>
+      <td class="muted">${esc(w.submitTime || "—")}</td>
+      <td><span class="pill ${/已|完成/.test(w.statusStr || "") ? "good" : ""}">${esc(w.statusStr || "—")}</span></td>
+      <td>${action}</td>
+    </tr>`; }).join("")}</tbody></table></div>`;
+  $("#drawerBody").querySelectorAll("[data-cwork]").forEach((el) => {
+    el.onclick = () => {
+      const w = items[Number(el.dataset.cwork)];
+      openCourseWork(Number(w.wrId || w.id), w);
+    };
+  });
 }
 
 function paintExams(data) {
@@ -1591,8 +1605,9 @@ function renderDetail(summary) {
 async function openWork(chapterId, w) {
   const c = state.course;
   if (!c) return;
-  state.work = { chapterId, task: w };
+  state.work = { kind: "chapter", chapterId, task: w };
   const dlg = $("#workDialog");
+  $("#workSubmit").textContent = "提交测验";
   $("#workTitle").textContent = w.name || "章节测验";
   $("#workMeta").textContent = "正在读取题目…";
   $("#workBody").innerHTML = `<div class="muted">正在读取题目…</div>`;
@@ -1618,8 +1633,37 @@ async function openWork(chapterId, w) {
   }
 }
 
+// openCourseWork opens a course-level assignment (作业 tab). Those have no
+// chapter or jobid: the server reads them through the phone work module, one
+// question per page, and saves each answer with tempSave=true.
+async function openCourseWork(wrId, w) {
+  const c = state.course;
+  if (!c) return;
+  state.work = { kind: "course", wrId, task: w };
+  const dlg = $("#workDialog");
+  $("#workSubmit").textContent = "提交作业";
+  $("#workTitle").textContent = w.title || "作业";
+  $("#workMeta").textContent = "正在读取题目…";
+  $("#workBody").innerHTML = `<div class="muted">正在读取题目…（每页一题，题多时需要几秒）</div>`;
+  $("#workMsg").textContent = "";
+  $("#workMsg").className = "msg";
+  $("#workSubmit").disabled = true;
+  $("#workHint").textContent = "";
+  if (!dlg.open) dlg.showModal();
+  try {
+    const page = await api(acctPath(state.accountId,
+      `/courses/${c.courseId}/${c.clazzId}/course-works/${wrId}?cpi=${c.cpi}`));
+    if (!state.work || state.work.wrId !== wrId) return;
+    state.work.page = page;
+    renderWork(page);
+  } catch (e) {
+    $("#workMeta").textContent = "";
+    $("#workBody").innerHTML = `<div class="msg bad">读取题目失败：${esc(e.message)}</div>`;
+  }
+}
+
 function renderWork(page) {
-  $("#workTitle").textContent = page.title || "章节测验";
+  $("#workTitle").textContent = page.title || (state.work?.kind === "course" ? "作业" : "章节测验");
   const meta = [];
   if (page.status) meta.push(page.status);
   if (page.questionCount) meta.push(`${page.questionCount} 题`);
@@ -1676,9 +1720,13 @@ function renderWork(page) {
   if (page.fontError) {
     hint.push(`反爬字体无法自动解码（${page.fontError}），已改用原字体显示。`);
   }
-  hint.push(readOnly
-    ? "该测验当前为只读（已完成或不可作答），仅显示题目和历史答案。"
-    : "提交后服务端会立即判分；未通过可在允许次数内重做。");
+  if (readOnly) {
+    hint.push("当前为只读（已完成或不可作答），仅显示题目和历史答案。");
+  } else if (state.work?.kind === "course") {
+    hint.push("读取题目会在服务端创建（或复用）答题记录；提交时才写入答案并立即判分。");
+  } else {
+    hint.push("提交后服务端会立即判分；未通过可在允许次数内重做。");
+  }
   $("#workHint").textContent = hint.join(" ");
 }
 
@@ -1739,13 +1787,15 @@ async function submitWork() {
   $("#workMsg").textContent = "正在提交…";
   $("#workMsg").className = "msg";
   try {
-    const params = new URLSearchParams({
-      cpi: String(c.cpi),
-      chapterId: String(w.chapterId),
-      workId: String(w.task.workRelationId || ""),
-    });
-    const res = await api(acctPath(state.accountId,
-      `/courses/${c.courseId}/${c.clazzId}/works/${encodeURIComponent(w.task.jobId)}/submit?${params}`), {
+    const url = w.kind === "course"
+      ? acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/course-works/${w.wrId}/submit?cpi=${c.cpi}`)
+      : acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/works/${encodeURIComponent(w.task.jobId)}/submit?` +
+          new URLSearchParams({
+            cpi: String(c.cpi),
+            chapterId: String(w.chapterId),
+            workId: String(w.task.workRelationId || ""),
+          }));
+    const res = await api(url, {
       method: "POST",
       body: JSON.stringify({ answers }),
     });
@@ -1762,8 +1812,10 @@ async function submitWork() {
         delete state.drawerCache[key].tasks;
         delete state.drawerCache[key].chapterExams;
         delete state.drawerCache[key].overview;
+        delete state.drawerCache[key].works;
       }
       if (state.drawer.tab === "tasks") await reloadDrawerTab("tasks", true);
+      if (state.drawer.tab === "works") await reloadDrawerTab("works", true);
     }
   } catch (e) {
     $("#workMsg").textContent = `提交失败：${e.message}`;

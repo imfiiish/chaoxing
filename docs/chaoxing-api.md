@@ -517,6 +517,57 @@ result), so the only options are pacing and caching:
   for up to 15 minutes when the API is rate limited; `handleAccountVideos` adds
   a `warning` field in that case.
 
+## Course-level assignment (作业 tab): phone work module
+
+Assignments reported by `stat2/work-stastics/stu-works` with `chapterId=0`,
+`workType=0` and no `jobid` are **not** chapter attachments: `progress/detail`
+has no entry for them, and `doHomeWorkNew` / `api/work` answer 403
+(`很抱歉，您没有权限访问这个页面`). They are only served by the phone work
+module:
+
+```
+GET  /mooc-ans/work/stu-work?courseId=&classId=&cpi=
+       -> list of all assignments; each <li data="...android/mtaskmsgspecial?...">
+          carries taskrefId (= wrId) and enc_task (32 hex)
+GET  /mooc-ans/android/mtaskmsgspecial?taskrefId=<wrId>&msgId=0&courseId=&userId=&clazzId=&type=work&enc_task=
+       -> 302 to /mooc-ans/work/phone/task-work?...&enc_task=
+GET  /mooc-ans/work/phone/task-work?...
+       -> intro page; jump() contains
+          /work/phone/doHomeWork?courseId=&workId=<wrId>&classId=&cpi=&enc=<32 hex>&...
+GET  /mooc-ans/work/phone/doHomeWork?courseId=&classId=&cpi=&workId=<wrId>&knowledgeid=0
+        &enc=&mooc=1&source=0&index=<n>&checkIntegrity=true[&workAnswerId=<id>]
+       -> one question per page; the first call (no workAnswerId) creates the
+          attempt and returns workRelationAnswerId / encWork / enc
+POST /mooc-ans/work/phone/doNormalHomeWorkSubmit?tempSave=true|false
+```
+
+- Page markup differs from the desktop quiz page:
+
+  | part | markup |
+  | --- | --- |
+  | type/number | `<h2 class="titType">6. 多选题</h2>` |
+  | stem | `<div class="ans-cc ..."><p>…</p></div>` |
+  | single | `<span data="answer{qid}" class="choose check" orichoice="A">A</span>` + `<div id="A" class="centerSpan"><p>text</p></div>` |
+  | multiple | `<span data="{qid}" class="dxcheck" orichoice="A">A</span>`; submit field is `answers{qid}` |
+  | judge | `<span data="true" class="check fl" aria-label="A.对">A</span>`; value is `true` / `false` |
+
+- Hidden inputs per page: `workRelationAnswerId`, `knowledgeid`, `enc`,
+  `encWork`, `source`, `courseId`, `workRelationId`, `classId`, `workTimesEnc`,
+  `answer{qid}`, `type{qid}`, `score{qid}`, `questionId`, `index`, `tempSave`.
+  Saving one question = POST that form with `tempSave=true`; the final question's
+  POST uses `tempSave=false` and returns `status` / `stuStatus` / `msg`.
+- **The current question number is server-session state, stored behind the
+  `jrose` cookie.** The first request of a session honours `index`; every later
+  request returns the pinned question, so `index=1..n` all come back as question
+  1 unless each request uses a new session. Read every page with a throwaway
+  client that shares the login cookies but not `jrose`; do the same for each
+  `tempSave` POST (a save is accepted from any session).
+- Reading a never-opened assignment creates an empty attempt: the works list
+  flips from `status=8` (未查看) to `status=6` (已保存). Reading does not write
+  answers; only the submit path does.
+- Submitted/closed assignments have no `doHomeWork?...&enc=` in the intro page
+  (the button becomes 查看/已截止), which is how the client detects read-only.
+
 ## Implementation map
 
 | Capability | Code |
@@ -538,5 +589,6 @@ result), so the only options are pacing and caching:
 | Knowledge-point quiz entry point (`api/work`) | `cx/work.go` `fetchWorkViaAPI` |
 | Anti-copy subset font decoding | `cx/font.go` `decodeWorkFont` / `deobfuscateWork` |
 | Quiz answer normalization + submit | `cx/work.go` `SubmitWork` / `buildWorkSubmitForm` |
+| Course-level assignment (phone work module) | `cx/coursework.go` `CourseWorks` / `FetchCourseWork` / `SubmitCourseWork` |
 | Quiz API endpoints | `main.go` `handleWorkPage` / `handleWorkSubmit` |
 | Quiz UI | `web/app.js` `openWork` / `renderWork` / `submitWork` |

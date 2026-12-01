@@ -56,6 +56,9 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/overview", handleCourseOverview)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/works", handleCourseWorks)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/course-works", handleCourseWorkList)
+	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}", handleCourseWorkPage)
+	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}/submit", handleCourseWorkSubmit)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/exams", handleCourseExams)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/chapter-exams", handleCourseChapterExams)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/signs", handleCourseSigns)
@@ -455,6 +458,69 @@ func handleCourseWorks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, data)
+}
+
+// handleCourseWorkList returns the assignment list with an "openable" flag:
+// course-level assignments (chapterId=0) cannot be opened through
+// /works/{jobId}, they need the phone work module behind /course-works/{wrId}.
+func handleCourseWorkList(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	data, err := acct.client.CourseWorks(courseID, clazzID, cpi)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func handleCourseWorkPage(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	wrID, _ := strconv.ParseInt(r.PathValue("wrId"), 10, 64)
+	if wrID == 0 {
+		writeErr(w, 400, "缺少作业参数")
+		return
+	}
+	page, err := acct.client.FetchCourseWork(courseID, clazzID, cpi, wrID)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func handleCourseWorkSubmit(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return
+	}
+	wrID, _ := strconv.ParseInt(r.PathValue("wrId"), 10, 64)
+	if wrID == 0 {
+		writeErr(w, 400, "缺少作业参数")
+		return
+	}
+	var req struct {
+		Answers map[string]string `json:"answers"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if len(req.Answers) == 0 {
+		writeErr(w, 400, "没有作答内容")
+		return
+	}
+	result, err := acct.client.SubmitCourseWork(courseID, clazzID, cpi, wrID, req.Answers)
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func handleCourseExams(w http.ResponseWriter, r *http.Request) {
