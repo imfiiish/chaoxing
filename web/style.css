@@ -357,6 +357,7 @@ footer {
 /* ------------------------------------------------- captcha dialog */
 
 .captcha-dialog .captcha-hint { padding: 10px 20px 0; font-size: 12px; line-height: 1.7; }
+.captcha-dialog .captcha-hint.small { font-size: 11px; opacity: .85; }
 .captcha-list { display: grid; gap: 12px; padding: 14px 20px 4px; }
 .captcha-row {
   display: grid; gap: 8px;
@@ -374,7 +375,9 @@ footer {
   border: 1px solid var(--line); border-radius: 6px;
   background: #fff; cursor: pointer;
 }
+.captcha-row .captcha-entry { display: flex; gap: 8px; align-items: center; }
 .captcha-row input {
+  flex: 1; min-width: 0;
   width: 100%; padding: 9px 10px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 16px; letter-spacing: 4px; text-transform: uppercase;

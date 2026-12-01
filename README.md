@@ -10,6 +10,7 @@
 
 ```bash
 cd chaoxing
+./tools/setup_ocr.sh        # 可选：验证码自动识别（uv venv + ddddocr）
 ./run.sh                    # 自动编译并启动，http://localhost:8090
 ```
 
@@ -73,7 +74,7 @@ cd chaoxing
 | 重复任务防护 | 同一账号下相同任务点已有任务时拒绝重复启动（HTTP 409），前端点击防抖 |
 | 批量开课 | 勾选“所有账号一起刷”后，按课程 ID 或课程名在其他账号上自动匹配并启动 |
 | 文档 / 超链接任务点 | 通过 `job/document`、`job/hyperlink` 一键完成 PDF / PPT / Word 和外链任务点，无需下载或打开链接 |
-| 风控验证码 | 被超星返回「提示页面」（HTTP 202 + `antispiderShowVerify.ac`）时，抓取该域名的验证码图片并在控制台输入；验证通过后不重登，被拦下的任务自动继续 |
+| 风控验证码 | 被超星返回「提示页面」（HTTP 202 + `antispiderShowVerify.ac`）时抓取验证码图片；默认用 ddddocr 自动识别全部域名（`tools/setup_ocr.sh`），失败才需手动输入，验证通过后不重登，被拦下的任务自动继续 |
 | 任务看板 | 汇总所有账号任务，按账号筛选，保留左右栏滚动位置，实时日志 |
 | 图片代理 | 课程封面、头像走 `/api/img` 绕过 CDN Referer 防盗链 |
 | 单页控制台 | 原生 HTML/CSS/JS，嵌入二进制，无 npm 依赖 |
@@ -162,6 +163,35 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
    刷课任务在下一次重试（最多 60 秒）时自动恢复；
 5. 若风控自己解除，下一次成功请求会立刻清掉这条待验证记录，不会一直提示。
 
+### 课程列表 403（`antispiderShowMsg.ac` / 9020）
+有些账号会被单独限死在旧课程列表接口 `mooc1-api/mycourse/backclazzdata` 上：
+它返回 **HTTP 403** 并跳转到 `antispiderShowMsg.ac`，JSON 版本还会给出
+`{"error_description":"我们发现您的访问有异常，请联系客服解决！(9020-log)"}` 和
+`locked_cookie` / `locked_ip`。这不是课程结束或登录失效，同一账号的
+`i.chaoxing.com`、`mooc2-ans` 和课程详情接口仍然正常。
+
+控制台会自动回退到新版课程页使用的 `mooc2-ans/visit/courselistdata`
+（`courseType=1` 的我学的课），从 HTML 课程卡片里解析 `courseId` / `clazzId` /
+`cpi`，所以课程列表仍能正常加载。只有回退也失败时才报错，并且错误信息会带上
+超星返回的原始原因，而不是笼统的「课程可能已结束」。
+
+#### 验证码自动识别（默认开启，Python + ddddocr）
+
+安装到项目根目录的 `.venv`（需要 [uv](https://docs.astral.sh/uv/)）：
+
+```bash
+./tools/setup_ocr.sh      # uv venv --python 3.12 .venv + uv pip install ddddocr
+```
+
+装好后重启服务即可：
+
+- **默认全部自动识别**：后台每 5 秒检查一次待验证挑战，前端发现新挑战也会立即请求识别；
+  所有域名（`mooc1` / `stat2-ans` 等）都会自动取图 → 识别 → 提交，成功后任务自动恢复；
+- 识别错误会换一张图重试，默认最多 3 次，同一域名失败后冷却 45 秒，避免连续答错；
+- 只有自动识别失败时才弹出验证码窗口，可手动输入或点「自动识别 / 自动识别全部」重试；
+- 未安装 ddddocr 时自动识别禁用，回退为手动输入流程；
+- 识别器只把图片喂给本地 Python 脚本 `tools/captcha_ocr.py`，不联网、不上传图片。
+
 **单账号并发 16 及以上很容易触发**，两门课同时开 16 并发会叠加成 32 路心跳，日常建议 2–4。
 
 ## 配置
@@ -172,6 +202,11 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | `CX_PHONE` / `CX_PASSWORD` | 空 | 兼容旧版单账号写法 |
 | `PORT` | `8090` | HTTP 端口 |
 | `CX_CXSECRET_FONT` | 空 | 解码章节测验反爬字体用的参照字体，默认自动查找 Noto Sans CJK / 思源黑体 |
+| `CX_OCR` | `1` | 设为 `0` 关闭验证码自动识别（后台自动解 + 手动按钮），仍可手动输入 |
+| `CX_OCR_TRIES` | `3` | 每张验证码最多识别并提交几次（1–5） |
+| `CX_OCR_PYTHON` | 自动查找 `.venv/bin/python` | 指定 Python 解释器 |
+| `CX_OCR_SCRIPT` | `tools/captcha_ocr.py` | 指定识别脚本 |
+| `CX_OCR_TIMEOUT` | `45` | 单次识别超时（秒） |
 
 `accounts.json` 保存所有账号（含密码，权限 `0600`），已被 `.gitignore` 忽略。
 
@@ -195,6 +230,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | GET | `/api/accounts/{id}/captcha` | 待输入的风控验证码（`host` / `message` / 已尝试次数） |
 | GET | `/api/accounts/{id}/captcha/image?host=` | 该域名的验证码 PNG（服务端代取，浏览器不直连超星） |
 | POST | `/api/accounts/{id}/captcha` | `{"host","code"}` 提交 4 位验证码；错误返回 400 并累加尝试次数 |
+| POST | `/api/accounts/{id}/captcha/auto` | `{"host","tries"}` 自动识别并提交该域名的验证码 |
+| GET | `/api/ocr` | 验证码识别器状态（是否安装 / python 路径 / 最大尝试次数） |
 | GET | `/api/accounts/{id}/courses?all=1` | 该账号的课程列表 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/videos?cpi=&page=` | 视频 / 文档任务点（每页 4 个上游页）+ 课程任务总数 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/overview?cpi=` | 课程概览（stat2 学习记录 + 待办） |
@@ -323,12 +360,14 @@ go test ./...            # 测试：字体解码、答案规范化、接口重�
 
 依赖：Go 1.22+，第三方依赖只有 `golang.org/x/image` 和 `golang.org/x/text`。
 可选：本机安装思源黑体 / Noto Sans CJK 后，才能解码章节测验的反爬字体。
+可选：`./tools/setup_ocr.sh` 创建 `.venv` 并安装 ddddocr，用于验证码自动识别（需要 uv）。
 
 ## 当前范围
 
-已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**在线作答与提交**（手动选择答案）。
+已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**在线作答与提交**（手动选择答案）；
+风控验证码的**自动识别与提交**（可选 ddddocr）。
 
-尚未实现：自动猜答案 / 题库、验证码作答、讨论、签到等写操作。
+尚未实现：自动猜答案 / 题库、讨论、签到等写操作。
 
 接口字段备忘见 [`docs/chaoxing-api.md`](docs/chaoxing-api.md)（不含 Cookie / token）。
 
@@ -338,10 +377,16 @@ go test ./...            # 测试：字体解码、答案规范化、接口重�
 chaoxing/
 ├── main.go              HTTP 服务 + 多账号 API + 静态资源
 ├── accounts.go          账号中心 / 持久化 / 全局任务汇总
+├── ocr.go               验证码自动识别：后台巡检 + 手动接口 + 状态
 ├── cx/
 │   ├── client.go        登录、课程、任务点、章节卡片、文档提交、视频心跳
+│   ├── captcha.go       风控验证码抓取 / 提交 / 自动重试
+│   ├── ocr.go           调用 .venv 里的 Python 识别脚本
 │   ├── watch.go         单账号后台任务（视频 / 文档）/ 日志 / 停止
 │   └── work.go          章节测验读取、明文合并、答案规范化、提交
+├── tools/
+│   ├── captcha_ocr.py   ddddocr 识别脚本（stdin 图片 → stdout JSON）
+│   └── setup_ocr.sh     uv venv + uv pip install ddddocr
 ├── docs/
 │   └── chaoxing-api.md  任务点接口字段备忘（已脱敏）
 ├── web/                 控制台前端（embed 进二进制）

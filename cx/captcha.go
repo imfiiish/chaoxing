@@ -1,6 +1,7 @@
 package cx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -293,6 +294,44 @@ func (c *Client) SolveCaptcha(host, code string) error {
 		return ErrCaptchaWrong
 	}
 	return fmt.Errorf("%w：%s", ErrCaptchaWrong, msg)
+}
+
+// SolveCaptchaAuto fetches the captcha, recognises it and submits the answer.
+// A wrong answer leaves the block in place and gets a fresh image, so tries is
+// the number of recognitions to spend (Chaoxing counts the attempts). On
+// success the recognised code is returned for the log / dashboard.
+func (c *Client) SolveCaptchaAuto(ctx context.Context, host string, tries int, recognizer CaptchaRecognizer) (string, error) {
+	if recognizer == nil {
+		return "", errors.New("没有配置验证码识别器")
+	}
+	if tries <= 0 {
+		tries = 1
+	}
+	var lastErr error
+	for i := 0; i < tries; i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		png, _, err := c.CaptchaImage(host)
+		if err != nil {
+			return "", err
+		}
+		code, err := recognizer.Recognize(ctx, png)
+		if err != nil {
+			return "", fmt.Errorf("自动识别失败：%w", err)
+		}
+		err = c.SolveCaptcha(host, code)
+		if err == nil {
+			return code, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrCaptchaWrong) {
+			return code, err
+		}
+		// Wrong answer: Chaoxing already served a new image, so the next
+		// iteration recognises that one instead of replaying the same code.
+	}
+	return "", lastErr
 }
 
 // captchaCodeLen is exported for the UI hint (4 characters, digits/letters).

@@ -63,13 +63,71 @@ var ErrAntiBot = errors.New("超星暂时限制了这个接口（风控验证）
 type HTTPError struct {
 	Code int
 	URL  string
+	// Reason is the explanation Chaoxing itself sent (anti-spider JSON or the
+	// antispiderShowMsg redirect). It is empty when the response had none.
+	Reason string
 }
 
 func (e *HTTPError) Error() string {
+	if e.Reason != "" {
+		if e.Code == http.StatusForbidden {
+			return fmt.Sprintf("超星返回 403：%s", e.Reason)
+		}
+		return fmt.Sprintf("超星返回 HTTP %d: %s（%s）", e.Code, e.URL, e.Reason)
+	}
 	if e.Code == http.StatusForbidden {
 		return "超星返回 403：课程可能已结束、章节未开放、无权限或会话异常"
 	}
 	return fmt.Sprintf("超星返回 HTTP %d: %s", e.Code, e.URL)
+}
+
+// newHTTPError adds the upstream explanation when the failed response has
+// one. A 403 from Chaoxing is usually anti-spider, not "course ended", and the
+// reason should say so (e.g. 9020 访问异常 / antispiderShowMsg).
+func newHTTPError(resp *http.Response, u string, body []byte) *HTTPError {
+	return &HTTPError{Code: resp.StatusCode, URL: u, Reason: upstreamReason(resp, body)}
+}
+
+func upstreamReason(resp *http.Response, body []byte) string {
+	var payload struct {
+		ErrorDescription string `json:"error_description"`
+		Msg              string `json:"msg"`
+		Error            string `json:"error"`
+	}
+	if len(body) > 0 && body[0] == '{' && json.Unmarshal(body, &payload) == nil {
+		for _, s := range []string{payload.ErrorDescription, payload.Msg} {
+			if s = strings.TrimSpace(s); s != "" {
+				return clipReason(s)
+			}
+		}
+	}
+	if resp != nil && resp.Request != nil && resp.Request.URL != nil {
+		q := resp.Request.URL.Query()
+		if raw := q.Get("msg"); raw != "" {
+			// antispiderShowMsg uses Z as an URL-escape marker: ZE6Z88... is
+			// %E6%88... and decodes to the Chinese explanation.
+			decoded := strings.ReplaceAll(raw, "Z", "%")
+			if s, err := url.QueryUnescape(decoded); err == nil && s != "" {
+				return clipReason(s)
+			}
+		}
+	}
+	if len(body) > 0 {
+		if title := htmlTitleRe.FindSubmatch(body); len(title) > 1 {
+			s := strings.Join(strings.Fields(stdhtml.UnescapeString(string(title[1]))), " ")
+			if s != "" && s != "提示页面" {
+				return clipReason(s)
+			}
+		}
+	}
+	return ""
+}
+
+func clipReason(s string) string {
+	if runes := []rune(strings.TrimSpace(s)); len(runes) > 160 {
+		return string(runes[:160]) + "…"
+	}
+	return strings.TrimSpace(s)
 }
 
 type Client struct {
@@ -493,7 +551,7 @@ func (c *Client) getJSON(u string, params url.Values, referer string, out any) e
 			return err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return &HTTPError{Code: resp.StatusCode, URL: u}
+			return newHTTPError(resp, u, body)
 		}
 		if looksLikeHTML(body) {
 			lastErr = c.antiBotError(u, body)
@@ -518,7 +576,7 @@ func (c *Client) getJSONOnce(u string, params url.Values, referer string, out an
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HTTPError{Code: resp.StatusCode, URL: u}
+		return newHTTPError(resp, u, body)
 	}
 	if looksLikeHTML(body) {
 		return c.antiBotError(u, body)
@@ -598,8 +656,10 @@ func visibleText(body []byte) string {
 	s := stripBlocksRe.ReplaceAllString(string(body), " ")
 	s = stripTagsRe.ReplaceAllString(s, " ")
 	s = strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
-	if len(s) > 120 {
-		s = string([]rune(s)[:120]) + "…"
+	// Count runes, not bytes: a short Chinese sentence can exceed 120 bytes
+	// but have far fewer than 120 runes, and slicing it would panic.
+	if runes := []rune(s); len(runes) > 120 {
+		s = string(runes[:120]) + "…"
 	}
 	return s
 }
@@ -620,7 +680,7 @@ func (c *Client) postJSON(u string, params, form url.Values, referer string, out
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &HTTPError{Code: resp.StatusCode, URL: u}
+		return newHTTPError(resp, u, body)
 	}
 	if err := DecodeJSON(body, out); err != nil {
 		return fmt.Errorf("%s 返回非 JSON: %v; %.200s", u, err, string(body))
@@ -710,6 +770,15 @@ func (c *Client) fetchCourses() ([]Course, error) {
 		} `json:"channelList"`
 	}
 	if err := c.getJSON(moocAPI+"/mycourse/backclazzdata", nil, "https://i.chaoxing.com/base", &payload); err != nil {
+		// Anti-spider sometimes locks this old JSON endpoint for one account
+		// (HTTP 403 + antispiderShowMsg.ac, 9020) while the mooc2 course page
+		// still works. Its HTML course list has the same ids.
+		var he *HTTPError
+		if errors.As(err, &he) && he.Code == http.StatusForbidden {
+			if courses, ferr := c.fetchCoursesFromWeb(); ferr == nil && len(courses) > 0 {
+				return courses, nil
+			}
+		}
 		return nil, err
 	}
 	out := make([]Course, 0, len(payload.ChannelList))
@@ -807,7 +876,7 @@ func (c *Client) StatContext(courseID, clazzID, cpi int64) (*StatContext, error)
 		return nil, c.antiBotError(stat+"/study-data/index", body)
 	}
 	if resp != nil && resp.StatusCode != http.StatusOK {
-		return nil, &HTTPError{Code: resp.StatusCode, URL: stat + "/study-data/index"}
+		return nil, newHTTPError(resp, stat+"/study-data/index", body)
 	}
 	grab := func(re *regexp.Regexp) string {
 		m := re.FindStringSubmatch(html)
@@ -1294,7 +1363,7 @@ func (c *Client) taskPointPages(courseID, clazzID, cpi int64, first, last int) (
 		case err != nil:
 			return nil, totalPage, err
 		case resp.StatusCode < 200 || resp.StatusCode >= 300:
-			return nil, totalPage, &HTTPError{Code: resp.StatusCode, URL: statAPI + "/task/s/progress/detail"}
+			return nil, totalPage, newHTTPError(resp, statAPI+"/task/s/progress/detail", body)
 		case looksLikeHTML(body):
 			lastErr = c.antiBotError(statAPI+"/task/s/progress/detail", body)
 			if retries >= maxRetries {

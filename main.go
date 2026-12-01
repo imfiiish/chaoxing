@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -30,8 +31,10 @@ var (
 func main() {
 	loadDotEnv(".env")
 	port := envOr("PORT", "8090")
+	setupOCR()
 	hub = NewHub()
 	hub.LoginAll()
+	ocrSolver.start(context.Background())
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", handleStatus)
@@ -46,6 +49,8 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{id}/captcha", handleAccountCaptcha)
 	mux.HandleFunc("GET /api/accounts/{id}/captcha/image", handleAccountCaptchaImage)
 	mux.HandleFunc("POST /api/accounts/{id}/captcha", handleAccountCaptchaSolve)
+	mux.HandleFunc("POST /api/accounts/{id}/captcha/auto", handleAccountCaptchaAuto)
+	mux.HandleFunc("GET /api/ocr", handleOCRStatus)
 	mux.HandleFunc("GET /api/accounts/{id}/courses", handleAccountCourses)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/videos", handleAccountVideos)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/overview", handleCourseOverview)

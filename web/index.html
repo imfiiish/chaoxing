@@ -150,13 +150,15 @@
       <button id="captchaClose" class="ghost small" type="button">关闭</button>
     </div>
     <p class="captcha-hint muted">
-      超星返回了「提示页面」（HTTP 202 + antispiderShowVerify.ac）。输入图片里的 4 位字符后，
-      被拦下的心跳/任务会在 1 分钟内自动继续；不输入也没关系，风控通常 1–2 分钟自己解除。
+      超星返回了「提示页面」（HTTP 202 + antispiderShowVerify.ac）。默认会自动识别并提交每个域名的验证码，
+      识别失败时才需要手动输入；验证通过后被拦下的心跳/任务会在 1 分钟内自动继续。
     </p>
+    <p id="captchaOcrStatus" class="captcha-hint muted small"></p>
     <div id="captchaList" class="captcha-list"></div>
     <p id="captchaDialogMsg" class="msg"></p>
     <div class="work-foot">
       <span class="muted">每个域名一张验证码，只提交填写的那些。点图片可换一张。</span>
+      <button id="captchaAutoAll" class="ghost" type="button">自动识别全部</button>
       <button id="captchaSolve" class="primary" type="button">提交验证码</button>
     </div>
   </dialog>

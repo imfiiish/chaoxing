@@ -16,6 +16,8 @@ const state = {
   captchaAccount: null,
   captchaItems: [],
   captchaPrompted: new Set(),
+  captchaAutoBusy: new Set(),
+  ocr: null,
   pollTimer: null,
   lastRunning: false,
   drawerCache: {},
@@ -122,6 +124,7 @@ function countdown(ms) {
 
 async function boot() {
   bindEvents();
+  await loadOCRStatus();
   try {
     await refreshAccounts();
   } catch (e) {
@@ -274,7 +277,49 @@ async function openCaptchaDialog(id) {
   msg.textContent = "";
   const dlg = $("#captchaDialog");
   if (!dlg.open) dlg.showModal();
+  await loadOCRStatus();
   await renderCaptchaList();
+  // Opened manually (or before the status was known): still recognise all
+  // hosts that have not been attempted yet. Failures stay visible for typing.
+  if (ocrReady()) {
+    const pending = state.captchaItems
+      .map((c) => c.host)
+      .filter((host) => !state.captchaPrompted.has(`${id}|${host}`));
+    if (pending.length) {
+      for (const host of pending) state.captchaPrompted.add(`${id}|${host}`);
+      autoSolveAll(pending);
+    }
+  }
+}
+
+async function loadOCRStatus() {
+  try {
+    state.ocr = await api("/api/ocr");
+  } catch (e) {
+    state.ocr = { enabled: false, available: false, error: e.message };
+  }
+  renderOCRStatus();
+}
+
+const ocrReady = () =>
+  !!(state.ocr && state.ocr.enabled && state.ocr.available);
+
+function renderOCRStatus() {
+  const el = $("#captchaOcrStatus");
+  if (!el) return;
+  const ocr = state.ocr;
+  const autoAll = $("#captchaAutoAll");
+  if (autoAll) autoAll.disabled = !ocrReady();
+  if (!ocr || !ocr.enabled) {
+    el.textContent = "自动识别已关闭（CX_OCR=0），请手动输入验证码。";
+    return;
+  }
+  if (!ocr.available) {
+    el.textContent = `自动识别不可用：${ocr.error || "未安装 ddddocr"}。` +
+      "运行 tools/setup_ocr.sh 后重启服务。";
+    return;
+  }
+  el.textContent = `自动识别已就绪（ddddocr，每次最多尝试 ${ocr.tries || 3} 次），被拦下时服务端也会自动处理。`;
 }
 
 async function renderCaptchaList() {
@@ -289,10 +334,12 @@ async function renderCaptchaList() {
     return;
   }
   state.captchaItems = data.items || [];
+  renderOCRStatus();
   if (!state.captchaItems.length) {
     list.innerHTML = `<div class="muted">这个账号当前没有待输入的验证码了。</div>`;
     return;
   }
+  const canAuto = ocrReady();
   list.innerHTML = state.captchaItems.map((c, i) => `
     <div class="captcha-row" data-host="${esc(c.host)}">
       <div class="captcha-meta">
@@ -301,8 +348,12 @@ async function renderCaptchaList() {
         ${c.attempts
           ? `<div class="captcha-warn">已尝试 ${c.attempts} 次${c.lastError ? "：" + esc(c.lastError) : ""}</div>`
           : ""}
-        <input data-code="${i}" maxlength="4" autocomplete="off" spellcheck="false"
-          placeholder="输入 4 位字符" />
+        <div class="captcha-entry">
+          <input data-code="${i}" maxlength="4" autocomplete="off" spellcheck="false"
+            placeholder="输入 4 位字符" />
+          <button class="tiny ghost" type="button" data-auto="${i}"
+            ${canAuto ? "" : "disabled"}>自动识别</button>
+        </div>
       </div>
       <img alt="验证码" title="点击换一张" data-refresh="${i}"
         src="${esc(captchaImageUrl(id, c.host))}" />
@@ -316,6 +367,12 @@ async function renderCaptchaList() {
   });
   list.querySelectorAll("input[data-code]").forEach((el) => {
     el.onkeydown = (ev) => { if (ev.key === "Enter") solveCaptcha(); };
+  });
+  list.querySelectorAll("[data-auto]").forEach((el) => {
+    el.onclick = () => {
+      const item = state.captchaItems[Number(el.dataset.auto)];
+      if (item) autoSolveCaptcha(item.host, el);
+    };
   });
   const first = list.querySelector("input[data-code]");
   if (first) setTimeout(() => first.focus(), 30);
@@ -374,9 +431,73 @@ async function solveCaptcha() {
   setTimeout(closeCaptchaDialog, 1200);
 }
 
-// maybePromptCaptcha opens the dialog once per (account, host) so a running
-// job that hit the wall keeps going instead of waiting for a badge to be
-// noticed. Closing it does not re-open until a new challenge appears.
+async function autoSolveCaptcha(host, btn) {
+  const id = state.captchaAccount;
+  if (!id || !host) return;
+  const msg = $("#captchaDialogMsg");
+  if (btn) btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = `正在自动识别 ${host} 的验证码…`;
+  try {
+    const res = await api(acctPath(id, "/captcha/auto"), {
+      method: "POST", body: JSON.stringify({ host }),
+    });
+    msg.className = "msg good";
+    msg.textContent = `${host} 自动识别为 ${res.code}，验证通过。`;
+  } catch (e) {
+    msg.className = "msg bad";
+    msg.textContent = `${host} 自动识别失败：${e.message}`;
+    if (btn) btn.disabled = false;
+  }
+  await refreshAccounts();
+  await renderCaptchaList();
+  if (!(accountById(id)?.captchas || []).length) {
+    await poll(true);
+    setTimeout(closeCaptchaDialog, 1200);
+  }
+}
+
+async function autoSolveAll(onlyHosts) {
+  const id = state.captchaAccount;
+  if (!id) return;
+  const hosts = onlyHosts || state.captchaItems.map((c) => c.host);
+  if (!hosts.length) return;
+  const btn = $("#captchaAutoAll");
+  const msg = $("#captchaDialogMsg");
+  btn.disabled = true;
+  const errors = [];
+  const solved = [];
+  for (const host of hosts) {
+    msg.className = "msg";
+    msg.textContent = `正在自动识别 ${host} 的验证码…`;
+    try {
+      const res = await api(acctPath(id, "/captcha/auto"), {
+        method: "POST", body: JSON.stringify({ host }),
+      });
+      solved.push(`${host} → ${res.code}`);
+    } catch (e) {
+      errors.push(`${host}：${e.message}`);
+    }
+  }
+  btn.disabled = false;
+  await refreshAccounts();
+  await renderCaptchaList();
+  if (errors.length) {
+    msg.className = "msg bad";
+    msg.textContent = errors.join("；");
+    return;
+  }
+  msg.className = "msg good";
+  msg.textContent = `自动识别通过：${solved.join("，")}`;
+  if (!(accountById(id)?.captchas || []).length) {
+    await poll(true);
+    setTimeout(closeCaptchaDialog, 1400);
+  }
+}
+
+// maybePromptCaptcha handles a new (account, host) challenge exactly once.
+// By default every challenge is recognised automatically; the dialog only
+// appears when that fails, so the user can type the code by hand.
 function maybePromptCaptcha() {
   const dlg = $("#captchaDialog");
   if (!dlg || dlg.open || !state.accounts.length) return;
@@ -387,6 +508,10 @@ function maybePromptCaptcha() {
       alive.add(key);
       if (state.captchaPrompted.has(key)) continue;
       state.captchaPrompted.add(key);
+      if (ocrReady()) {
+        autoSolvePending(a.id, c.host, key);
+        continue;
+      }
       openCaptchaDialog(a.id);
       return;
     }
@@ -394,6 +519,39 @@ function maybePromptCaptcha() {
   for (const key of [...state.captchaPrompted]) {
     if (!alive.has(key)) state.captchaPrompted.delete(key);
   }
+}
+
+// autoSolvePending is the default path for every new challenge: recognise and
+// submit without opening the dialog. On failure (or when the server is
+// already working on it) the dialog becomes the fallback.
+async function autoSolvePending(id, host, key) {
+  if (state.captchaAutoBusy.has(key)) return;
+  state.captchaAutoBusy.add(key);
+  let failed = null;
+  try {
+    await api(acctPath(id, "/captcha/auto"), {
+      method: "POST", body: JSON.stringify({ host }),
+    });
+  } catch (e) {
+    failed = e;
+  } finally {
+    state.captchaAutoBusy.delete(key);
+  }
+  if (failed) {
+    if (String(failed.message || "").includes("正在自动识别")) {
+      // The background solver got there first; check again shortly.
+      state.captchaPrompted.delete(key);
+      setTimeout(() => { refreshAccounts().catch(() => {}); }, 2500);
+      return;
+    }
+    if (!state.captchaAccount && !$("#captchaDialog").open) {
+      await openCaptchaDialog(id);
+      const msg = $("#captchaDialogMsg");
+      msg.className = "msg bad";
+      msg.textContent = `${host} 自动识别失败：${failed.message}，请手动输入。`;
+    }
+  }
+  await refreshAccounts().catch(() => {});
 }
 
 async function addAccount(ev) {
@@ -1767,6 +1925,7 @@ function bindEvents() {
   });
   $("#captchaClose").onclick = closeCaptchaDialog;
   $("#captchaSolve").onclick = solveCaptcha;
+  $("#captchaAutoAll").onclick = autoSolveAll;
   $("#captchaDialog").addEventListener("cancel", () => { state.captchaAccount = null; });
   $("#captchaDialog").addEventListener("click", (ev) => {
     if (ev.target === $("#captchaDialog")) closeCaptchaDialog();

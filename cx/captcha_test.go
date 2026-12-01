@@ -217,3 +217,17 @@ func TestCaptchaAutoClearsOnRecovery(t *testing.T) {
 		t.Fatal("recovered host should clear the challenge")
 	}
 }
+
+func TestVisibleTextCountsRunes(t *testing.T) {
+	// 80 Chinese runes are 240 bytes: the old byte-length check then sliced
+	// the rune slice at 120 and panicked on every short Chinese challenge page.
+	short := []byte("<p>" + strings.Repeat("超", 80) + "</p>")
+	if got := visibleText(short); got != strings.Repeat("超", 80) {
+		t.Fatalf("short text = %q", got)
+	}
+	long := []byte("<p>" + strings.Repeat("星", 130) + "</p>")
+	got := visibleText(long)
+	if !strings.HasSuffix(got, "…") || len([]rune(got)) != 121 {
+		t.Fatalf("long text length = %d", len([]rune(got)))
+	}
+}
