@@ -743,7 +743,7 @@ func htmlResponseError(u string, body []byte) error {
 			hint += "（" + extra + "）"
 		}
 	}
-	return fmt.Errorf("%w: %s 返回 HTML 页面（可能触发风控或需要验证）: %s；等 1-2 分钟再试通常就恢复了。并发建议降到 2-4", ErrAntiBot, u, hint)
+	return fmt.Errorf("%w: %s 返回 HTML 页面（可能触发风控或需要验证）: %s；等 1-2 分钟再试通常就恢复了", ErrAntiBot, u, hint)
 }
 
 var (

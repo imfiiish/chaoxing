@@ -826,7 +826,6 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		ChapterID   int64    `json:"chapterId"`
 		JobIDs      []string `json:"jobIds"`
 		Interval    int      `json:"interval"`
-		Concurrency int      `json:"concurrency"`
 		CourseName  string   `json:"courseName"`
 		AutoResolve bool     `json:"autoResolve"`
 		ReadMinutes int      `json:"readMinutes"`
@@ -863,7 +862,6 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		ChapterID:   req.ChapterID,
 		JobIDs:      req.JobIDs,
 		Interval:    interval,
-		Concurrency: req.Concurrency,
 		ReadMinutes: req.ReadMinutes,
 	})
 	if err != nil {

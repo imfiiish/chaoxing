@@ -7,7 +7,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -49,9 +48,12 @@ type Job struct {
 	running bool
 	queued  bool
 	cancel  context.CancelFunc
-	videos  []*VideoJob
-	logs    []LogLine
-	err     string
+	// run executes the job. It is installed by Start/startReadTime and only
+	// called by Manager.dispatch, which guarantees jobs run one at a time.
+	run    func()
+	videos []*VideoJob
+	logs   []LogLine
+	err    string
 }
 
 type LogLine struct {
@@ -123,6 +125,82 @@ func (m *Manager) insert(job *Job, targets map[string]bool) error {
 	return nil
 }
 
+// dispatch starts the oldest queued job when the account is idle. It is called
+// after every insert and after every job finishes, so jobs of one account run
+// strictly one after another.
+func (m *Manager) dispatch() {
+	m.mu.Lock()
+	if m.active != "" {
+		m.mu.Unlock()
+		return
+	}
+	// m.order is newest first, so scan from the end for the oldest queued job.
+	var next *Job
+	for i := len(m.order) - 1; i >= 0; i-- {
+		j := m.jobs[m.order[i]]
+		if j == nil {
+			continue
+		}
+		j.mu.Lock()
+		queued := j.queued
+		j.mu.Unlock()
+		if queued {
+			next = j
+			break
+		}
+	}
+	if next == nil {
+		m.mu.Unlock()
+		return
+	}
+	m.active = next.ID
+	m.mu.Unlock()
+
+	next.mu.Lock()
+	if !next.queued {
+		// Stopped between the scan and now; try the next job instead.
+		next.mu.Unlock()
+		m.mu.Lock()
+		if m.active == next.ID {
+			m.active = ""
+		}
+		m.mu.Unlock()
+		m.dispatch()
+		return
+	}
+	next.queued = false
+	next.running = true
+	run := next.run
+	next.mu.Unlock()
+	if run == nil {
+		m.finish(next)
+		return
+	}
+	next.log("任务开始")
+	go func() {
+		run()
+		m.finish(next)
+	}()
+}
+
+// finish marks a job as no longer running and hands the account queue to the
+// next job, if any.
+func (m *Manager) finish(job *Job) {
+	job.mu.Lock()
+	job.running = false
+	cancel := job.cancel
+	job.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.mu.Lock()
+	if m.active == job.ID {
+		m.active = ""
+	}
+	m.mu.Unlock()
+	m.dispatch()
+}
+
 func (j *Job) log(format string, args ...any) {
 	line := LogLine{At: time.Now().Format("15:04:05"), Text: fmt.Sprintf(format, args...)}
 	j.mu.Lock()
@@ -180,52 +258,38 @@ func isWatchableType(typ string) bool {
 	return IsHyperlinkTask(typ) || IsReadTask(typ)
 }
 
-// Manager owns every running watch job.
+// Manager owns every watch job of one account. Jobs run strictly one at a
+// time: a second course started while another job is active is queued and
+// launched as soon as the current job finishes.
 const (
-	maxAccountConcurrency = 64
-	defaultConcurrency    = 4
 	// maxTopUpPasses bounds how many times a finished-but-short video is
 	// replayed while waiting for the server to credit watch time.
 	maxTopUpPasses = 3
 )
 
-// clampConcurrency bounds the per-job worker count. The UI offers
-// 1/2/4/8/16/32/64; API callers get the same limits.
-func clampConcurrency(n int) int {
-	if n <= 0 {
-		return defaultConcurrency
-	}
-	if n > maxAccountConcurrency {
-		return maxAccountConcurrency
-	}
-	return n
-}
-
 type Manager struct {
 	ownerID string
 	mu      sync.Mutex
-	sem     chan struct{}
+	active  string // id of the running job, empty when idle
 	jobs    map[string]*Job
 	order   []string
 }
 
-// NewManager creates a job manager for one account. Each account gets its own
-// semaphore so multiple accounts can watch videos at the same time without
-// sharing (and starving) a single global concurrency pool.
+// NewManager creates a job manager for one account. Each account has its own
+// queue, so accounts do not block each other, while a single account never
+// reports more than one task point at a time.
 func NewManager(ownerID string) *Manager {
 	return &Manager{
 		ownerID: ownerID,
-		sem:     make(chan struct{}, maxAccountConcurrency),
 		jobs:    map[string]*Job{},
 	}
 }
 
 // WatchOptions selects which videos to watch.
 type WatchOptions struct {
-	ChapterID   int64    // 0 = all chapters
-	JobIDs      []string // empty = all unfinished videos
-	Interval    time.Duration
-	Concurrency int // videos watched in parallel, default 4
+	ChapterID int64    // 0 = all chapters
+	JobIDs    []string // empty = all unfinished videos
+	Interval  time.Duration
 
 	// ReadMinutes > 0 starts a 补阅读时长 job for the read task in ChapterID
 	// (JobIDs[0] must be its read-... job id) instead of a normal task job.
@@ -240,7 +304,6 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	if opts.Interval < 5*time.Second {
 		opts.Interval = 5 * time.Second
 	}
-	opts.Concurrency = clampConcurrency(opts.Concurrency)
 	if opts.ReadMinutes > 0 {
 		return m.startReadTime(c, course, opts)
 	}
@@ -271,25 +334,20 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		CourseID:  course.CourseID,
 		ClazzID:   course.ClazzID,
 		Cpi:       course.Cpi,
-		queued:    false,
-		running:   true, // active from the moment it is inserted
+		queued:    true, // dispatched below
 		cancel:    cancel,
 		videos:    videos,
 	}
-	job.log("创建任务：%s，共 %d 个任务点，并发 %d", job.Title, len(videos), opts.Concurrency)
+	job.run = func() {
+		runJob(ctx, c, course, job, opts.Interval)
+	}
+	job.log("创建任务：%s，共 %d 个任务点", job.Title, len(videos))
 	if err := m.insert(job, targets); err != nil {
 		cancel()
 		return nil, err
 	}
 
-	go func() {
-		job.log("任务开始")
-		runJob(ctx, c, course, job, opts.Interval, opts.Concurrency, m.sem)
-		job.mu.Lock()
-		job.running = false
-		job.mu.Unlock()
-		cancel()
-	}()
+	m.dispatch()
 
 	snap := job.snapshot()
 	return &snap, nil
@@ -326,26 +384,22 @@ func (m *Manager) startReadTime(c *Client, course Course, opts WatchOptions) (*J
 		CourseID:    course.CourseID,
 		ClazzID:     course.ClazzID,
 		Cpi:         course.Cpi,
-		running:     true,
+		queued:      true, // dispatched below
 		cancel:      cancel,
 		videos:      []*VideoJob{v},
 		ReadMinutes: minutes,
+	}
+	job.run = func() {
+		// logs.js reports every 5 seconds; a longer interval would make the
+		// server drop most of the elapsed time.
+		runJob(ctx, c, course, job, 5*time.Second)
 	}
 	job.log("创建补阅读时长任务：%s，%d 分钟", job.Title, minutes)
 	if err := m.insert(job, map[string]bool{v.JobID: true}); err != nil {
 		cancel()
 		return nil, err
 	}
-	go func() {
-		job.log("任务开始")
-		// logs.js reports every 5 seconds; a longer interval would make the
-		// server drop most of the elapsed time.
-		runJob(ctx, c, course, job, 5*time.Second, 1, m.sem)
-		job.mu.Lock()
-		job.running = false
-		job.mu.Unlock()
-		cancel()
-	}()
+	m.dispatch()
 	snap := job.snapshot()
 	return &snap, nil
 }
@@ -422,110 +476,92 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 	return videos
 }
 
-func runJob(ctx context.Context, c *Client, course Course, job *Job, interval time.Duration, concurrency int, sem chan struct{}) {
+// runJob processes the job's task points one after another. The account-wide
+// queue guarantees that no two jobs (and therefore no two task points) report
+// at the same time.
+func runJob(ctx context.Context, c *Client, course Course, job *Job, interval time.Duration) {
 	total := len(job.videos)
-	workers := concurrency
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > total {
-		workers = total
-	}
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1)) - 1
-				if i >= total {
-					return
-				}
-				v := job.videos[i]
-				if ctx.Err() != nil {
-					job.mu.Lock()
-					if v.Status == "pending" || v.Status == "running" {
-						v.Status = "stopped"
-						v.Message = "已停止"
-					}
-					job.mu.Unlock()
-					continue
-				}
-				job.mu.Lock()
-				if v.Status == "skipped" {
-					job.mu.Unlock()
-					continue
-				}
-				v.Status = "running"
-				job.mu.Unlock()
-				job.log("[%d/%d] %s %s", i+1, total, v.Type, shortName(v.Name))
-				runOne := watchOne
-				switch {
-				case v.Type == "文档":
-					runOne = completeDocument
-				case IsHyperlinkTask(v.Type):
-					runOne = completeHyperlink
-				case IsReadTask(v.Type):
-					runOne = completeRead
-				case v.Type == "阅读时长":
-					runOne = completeReadTime
-				}
-				var passed bool
-				var err error
-				for attempt := 1; attempt <= 3; attempt++ {
-					passed, err = runOne(ctx, c, course, job, v, interval, sem, job.log)
-					if passed || errors.Is(err, ErrChapterLocked) ||
-						errors.Is(err, context.Canceled) || ctx.Err() != nil {
+	for i, v := range job.videos {
+		if ctx.Err() != nil {
+			job.mu.Lock()
+			if v.Status == "pending" || v.Status == "running" {
+				v.Status = "stopped"
+				v.Message = "已停止"
+			}
+			job.mu.Unlock()
+			continue
+		}
+		job.mu.Lock()
+		if v.Status == "skipped" {
+			job.mu.Unlock()
+			continue
+		}
+		v.Status = "running"
+		job.mu.Unlock()
+		job.log("[%d/%d] %s %s", i+1, total, v.Type, shortName(v.Name))
+		runOne := watchOne
+		switch {
+		case v.Type == "文档":
+			runOne = completeDocument
+		case IsHyperlinkTask(v.Type):
+			runOne = completeHyperlink
+		case IsReadTask(v.Type):
+			runOne = completeRead
+		case v.Type == "阅读时长":
+			runOne = completeReadTime
+		}
+		var passed bool
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			passed, err = runOne(ctx, c, course, job, v, interval, job.log)
+			if passed || errors.Is(err, ErrChapterLocked) ||
+				errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				break
+			}
+			if attempt < 3 {
+				if errors.Is(err, ErrAntiBot) {
+					job.log("  %s 被超星风控拦下，等待 60 秒后重试", shortName(v.Name))
+					if !sleepCtx(ctx, 60*time.Second) {
+						err = context.Canceled
 						break
 					}
-					if attempt < 3 {
-						if errors.Is(err, ErrAntiBot) {
-							job.log("  %s 被超星风控拦下，等待 60 秒后重试（并发建议降到 2-4）", shortName(v.Name))
-							if !sleepCtx(ctx, 60*time.Second) {
-								err = context.Canceled
-								break
-							}
-							continue
-						}
-						job.log("  %s 第 %d 次未完成，5 秒后重试", shortName(v.Name), attempt)
-						if !sleepCtx(ctx, 5*time.Second) {
-							err = context.Canceled
-							break
-						}
-					}
+					continue
 				}
-				job.mu.Lock()
-				v.Passed = passed
-				if err != nil {
-					switch {
-					case errors.Is(err, context.Canceled) || ctx.Err() != nil:
-						v.Status = "stopped"
-						v.Message = "已停止"
-					case errors.Is(err, ErrChapterLocked):
-						v.Status = "skipped"
-						v.Message = "章节未开放（需先完成上一章检测）"
-					default:
-						v.Status = "failed"
-						v.Message = err.Error()
-					}
-				} else if passed {
-					v.Status = "done"
-					v.Message = "已完成"
-				} else {
-					v.Status = "failed"
-					v.Message = "未通过（服务端未确认完成）"
-				}
-				job.mu.Unlock()
-				if err != nil && !errors.Is(err, context.Canceled) {
-					job.log("  %s ! %s", shortName(v.Name), err.Error())
-				} else if passed {
-					job.log("  %s ✓ 已完成", shortName(v.Name))
+				job.log("  %s 第 %d 次未完成，5 秒后重试", shortName(v.Name), attempt)
+				if !sleepCtx(ctx, 5*time.Second) {
+					err = context.Canceled
+					break
 				}
 			}
-		}()
+		}
+		job.mu.Lock()
+		v.Passed = passed
+		if err != nil {
+			switch {
+			case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+				v.Status = "stopped"
+				v.Message = "已停止"
+			case errors.Is(err, ErrChapterLocked):
+				v.Status = "skipped"
+				v.Message = "章节未开放（需先完成上一章检测）"
+			default:
+				v.Status = "failed"
+				v.Message = err.Error()
+			}
+		} else if passed {
+			v.Status = "done"
+			v.Message = "已完成"
+		} else {
+			v.Status = "failed"
+			v.Message = "未通过（服务端未确认完成）"
+		}
+		job.mu.Unlock()
+		if err != nil && !errors.Is(err, context.Canceled) {
+			job.log("  %s ! %s", shortName(v.Name), err.Error())
+		} else if passed {
+			job.log("  %s ✓ 已完成", shortName(v.Name))
+		}
 	}
-	wg.Wait()
 	job.log("任务结束")
 }
 
@@ -561,13 +597,7 @@ func watchShortfall(watchTimeMs int64, duration int) int {
 	return duration - seen
 }
 
-func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return false, context.Canceled
-	}
+func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, logf func(string, ...any)) (bool, error) {
 	atts, defaults, err := c.chapterCardsCached(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
@@ -800,13 +830,7 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 
 // completeDocument finishes a document task point with a single job/document
 // request. jtoken comes from the chapter's mArg attachment.
-func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return false, context.Canceled
-	}
+func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, logf func(string, ...any)) (bool, error) {
 	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
@@ -841,13 +865,7 @@ func completeDocument(ctx context.Context, c *Client, course Course, job *Job, v
 
 // completeHyperlink completes a hyperlink task point. The link is never
 // fetched; the ananas module reports the click with one GET.
-func completeHyperlink(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return false, context.Canceled
-	}
+func completeHyperlink(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, logf func(string, ...any)) (bool, error) {
 	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
@@ -891,13 +909,7 @@ func completeHyperlink(ctx context.Context, c *Client, course Course, job *Job, 
 
 // completeRead completes a 阅读 task point (insertreadV2) with a single
 // job/readv2 request. The jtoken comes from the chapter's mArg attachment.
-func completeRead(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return false, context.Canceled
-	}
+func completeRead(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, _ time.Duration, logf func(string, ...any)) (bool, error) {
 	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
@@ -936,13 +948,7 @@ func completeRead(ctx context.Context, c *Client, course Course, job *Job, v *Vi
 // The task point is already complete; this only feeds the course's 阅读累计
 // minutes (the server aggregates the intervals between logs and updates the
 // visible statistics the next day).
-func completeReadTime(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, sem chan struct{}, logf func(string, ...any)) (bool, error) {
-	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
-	case <-ctx.Done():
-		return false, context.Canceled
-	}
+func completeReadTime(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, logf func(string, ...any)) (bool, error) {
 	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
 	if err != nil {
 		return false, fmt.Errorf("读取章节资源失败: %w", err)
@@ -1095,10 +1101,21 @@ func (m *Manager) Stop(id string) bool {
 		return false
 	}
 	j.mu.Lock()
-	if j.cancel != nil {
-		j.cancel()
+	if j.queued {
+		// Not started yet: drop it from the queue so dispatch never launches it.
+		j.queued = false
+		for _, v := range j.videos {
+			if v.Status == "pending" || v.Status == "running" {
+				v.Status = "stopped"
+				v.Message = "已停止"
+			}
+		}
 	}
+	cancel := j.cancel
 	j.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	return true
 }
 
@@ -1160,6 +1177,15 @@ func (m *Manager) StopAll() {
 	m.mu.Unlock()
 	for _, j := range jobs {
 		j.mu.Lock()
+		if j.queued {
+			j.queued = false
+			for _, v := range j.videos {
+				if v.Status == "pending" || v.Status == "running" {
+					v.Status = "stopped"
+					v.Message = "已停止"
+				}
+			}
+		}
 		cancel := j.cancel
 		j.mu.Unlock()
 		if cancel != nil {

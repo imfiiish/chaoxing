@@ -26,8 +26,8 @@ type storedAccount struct {
 }
 
 // Account is one Chaoxing login plus its own job queue. All state is isolated
-// per account (cookies, courses, jobs, concurrency), so accounts can watch
-// videos at the same time.
+// per account (cookies, courses, jobs), so different accounts can watch videos
+// at the same time while one account processes a single task point at a time.
 type Account struct {
 	Phone    string
 	Password string

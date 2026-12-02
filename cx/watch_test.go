@@ -3,6 +3,7 @@ package cx
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func testJob(id string, targets ...string) *Job {
@@ -40,17 +41,6 @@ func TestManagerRejectsOverlappingTargets(t *testing.T) {
 	retry := testJob("j4", "v1")
 	if err := m.insert(retry, map[string]bool{"v1": true}); err != nil {
 		t.Fatalf("retry after completion should be allowed: %v", err)
-	}
-}
-
-func TestClampConcurrency(t *testing.T) {
-	cases := map[int]int{
-		-3: 4, 0: 4, 1: 1, 2: 2, 4: 4, 8: 8, 16: 16, 32: 32, 64: 64, 65: 64, 1000: 64,
-	}
-	for in, want := range cases {
-		if got := clampConcurrency(in); got != want {
-			t.Fatalf("clampConcurrency(%d) = %d, want %d", in, got, want)
-		}
 	}
 }
 
@@ -186,5 +176,103 @@ func TestWatchShortfall(t *testing.T) {
 		if got := watchShortfall(c.watchMs, c.duration); got != c.want {
 			t.Fatalf("watchShortfall(%d, %d) = %d, want %d", c.watchMs, c.duration, got, c.want)
 		}
+	}
+}
+
+func TestManagerRunsJobsSequentially(t *testing.T) {
+	m := NewManager("account")
+	started := make(chan string, 4)
+	release := make(chan struct{})
+
+	add := func(id string, block bool) {
+		j := &Job{ID: id, queued: true}
+		j.videos = []*VideoJob{{JobID: id, Status: "pending"}}
+		j.run = func() {
+			started <- id
+			if block {
+				<-release
+			}
+		}
+		if err := m.insert(j, map[string]bool{id: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	add("j1", true)
+	add("j2", false)
+	m.dispatch()
+
+	select {
+	case got := <-started:
+		if got != "j1" {
+			t.Fatalf("first started job = %s, want j1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first job did not start")
+	}
+
+	// While j1 is running, the queued j2 must not report anything.
+	select {
+	case got := <-started:
+		t.Fatalf("job %s started while j1 was still running", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case got := <-started:
+		if got != "j2" {
+			t.Fatalf("second started job = %s, want j2", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued job did not start after the first one finished")
+	}
+
+	// Jobs keep their queue order.
+	select {
+	case got := <-started:
+		t.Fatalf("unexpected extra job %s", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestStopQueuedJobNeverStarts(t *testing.T) {
+	m := NewManager("account")
+	started := make(chan string, 2)
+	release := make(chan struct{})
+
+	first := &Job{ID: "j1", queued: true}
+	first.videos = []*VideoJob{{JobID: "j1", Status: "pending"}}
+	first.run = func() {
+		started <- "j1"
+		<-release
+	}
+	if err := m.insert(first, map[string]bool{"j1": true}); err != nil {
+		t.Fatal(err)
+	}
+	second := &Job{ID: "j2", queued: true}
+	second.videos = []*VideoJob{{JobID: "j2", Status: "pending"}}
+	second.run = func() { started <- "j2" }
+	if err := m.insert(second, map[string]bool{"j2": true}); err != nil {
+		t.Fatal(err)
+	}
+
+	m.dispatch()
+	if got := <-started; got != "j1" {
+		t.Fatalf("first started job = %s", got)
+	}
+	if !m.Stop("j2") {
+		t.Fatal("stopping the queued job failed")
+	}
+	if snap, ok := m.Get("j2"); !ok || snap.Queued || snap.Running || snap.Videos[0].Status != "stopped" {
+		t.Fatalf("stopped queued job snapshot = %+v", snap)
+	}
+	close(release)
+
+	select {
+	case got := <-started:
+		t.Fatalf("stopped job %s still started", got)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
