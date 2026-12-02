@@ -88,8 +88,8 @@ func main() {
 	}
 	mux.Handle("/", http.FileServer(http.FS(static)))
 
-	addr := ":" + port
-	log.Printf("超星多账号刷课控制台: http://localhost%s", addr)
+	addr := "0.0.0.0:" + port
+	log.Printf("超星多账号刷课控制台: http://%s", addr)
 	log.Printf("已加载 %d 个账号，数据保存在 %s（任务恢复数据 %s）", len(hub.List()), accountsFile, jobsFile)
 
 	srv := &http.Server{Addr: addr, Handler: withCORS(mux)}
