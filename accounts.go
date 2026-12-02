@@ -411,13 +411,54 @@ func (h *Hub) Summary() HubSummary {
 	return s
 }
 
-// Jobs returns snapshots from every account, newest first. The list endpoint
-// only carries the most recent log lines; the per-job endpoint returns the
-// full log. This keeps a 1.5s poll small even after long runs.
+// Jobs returns snapshots from every account, newest first. Each snapshot
+// carries Remaining (estimated active seconds) and EtaAt (when that job is
+// expected to finish once the account's earlier jobs are done).
 func (h *Hub) Jobs() []cx.JobSnapshot {
 	var out []cx.JobSnapshot
 	for _, a := range h.List() {
 		out = append(out, a.manager.List()...)
+	}
+	now := time.Now()
+	// Estimate the queue per account: running job first, then queued jobs in
+	// creation order. EtaAt includes all jobs ahead in that account's queue.
+	groups := map[string][]int{}
+	for i := range out {
+		groups[out[i].AccountID] = append(groups[out[i].AccountID], i)
+	}
+	for _, idxs := range groups {
+		sort.SliceStable(idxs, func(a, b int) bool {
+			ja, jb := out[idxs[a]], out[idxs[b]]
+			if ja.Running != jb.Running {
+				return ja.Running
+			}
+			if ja.Queued != jb.Queued {
+				return ja.Queued
+			}
+			return ja.Created.Before(jb.Created)
+		})
+		// Running jobs finish independently (a forced start may run several).
+		// The queue resumes only once every running job is done.
+		base := now
+		for _, i := range idxs {
+			j := &out[i]
+			if !j.Running {
+				continue
+			}
+			j.EtaAt = cx.FinishAfter(now, j.Remaining)
+			if j.EtaAt.After(base) {
+				base = j.EtaAt
+			}
+		}
+		wait := 0
+		for _, i := range idxs {
+			j := &out[i]
+			if !j.Queued {
+				continue
+			}
+			wait += j.Remaining
+			j.EtaAt = cx.FinishAfter(base, wait)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
 	const listLogLimit = 120
@@ -447,14 +488,38 @@ func (h *Hub) StopJob(id string) bool {
 	return false
 }
 
+// ForceStartJob starts a queued job immediately, bypassing the account queue.
+func (h *Hub) ForceStartJob(id string) error {
+	for _, a := range h.List() {
+		if _, ok := a.manager.Get(id); ok {
+			return a.manager.ForceStart(id)
+		}
+	}
+	return cx.ErrJobNotFound
+}
+
+// SetJobConcurrency changes a job's worker count (1/2/4/8/16/32/64).
+func (h *Hub) SetJobConcurrency(id string, n int) bool {
+	for _, a := range h.List() {
+		if a.manager.SetConcurrency(id, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // LoginAll starts a background login for every account. Failures are kept on
-// the account and shown in the dashboard instead of blocking startup.
+// the account and shown in the dashboard instead of blocking startup. Restored
+// jobs are kicked only after a successful login; after a failure they stay
+// queued until a later login, cookie update or captcha solve kicks them.
 func (h *Hub) LoginAll() {
 	for _, a := range h.List() {
 		go func(a *Account) {
 			if _, err := a.login(true); err != nil {
-				log.Printf("账号 %s 登录失败: %v", a.Phone, err)
+				log.Printf("账号 %s 登录失败: %v（恢复的任务会保持排队，登录成功后继续）", a.Phone, err)
+				return
 			}
+			a.manager.Kick()
 		}(a)
 	}
 }

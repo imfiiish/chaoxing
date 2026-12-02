@@ -275,6 +275,7 @@ func handleAccountCaptchaAuto(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	acct.manager.Kick()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"code":    code,

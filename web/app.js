@@ -76,6 +76,42 @@ function fmtTime(iso) {
   return d.toLocaleTimeString("zh-CN", { hour12: false });
 }
 
+// fmtClock shows a nearby date + time, dropping the year for the current one.
+function fmtClock(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d) || d.getFullYear() < 2000) return "";
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleString("zh-CN", {
+    year: sameYear ? undefined : "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.round(Number(sec) || 0));
+  if (sec < 60) return "不到 1 分钟";
+  const mins = Math.round(sec / 60);
+  if (mins < 60) return `${mins} 分钟`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+}
+
+// jobOrder puts the running job first, then queued jobs in queue order, and
+// finished jobs last (newest first).
+function jobOrder(a, b) {
+  const rank = (j) => (j.running ? 0 : j.queued ? 1 : 2);
+  const ra = rank(a), rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  if (ra === 2) return new Date(b.created) - new Date(a.created);
+  return new Date(a.created) - new Date(b.created);
+}
+
 function img(url) {
   if (!url) return "";
   return "/api/img?u=" + encodeURIComponent(url);
@@ -1936,13 +1972,82 @@ function renderJobFilter() {
   }
 }
 
+function jobCardHTML(j) {
+  const badge = j.running
+    ? '<span class="badge running">进行中</span>'
+    : j.queued
+      ? '<span class="badge pending">排队中</span>'
+      : j.error
+        ? '<span class="badge failed">已停止</span>'
+        : '<span class="badge done">已结束</span>';
+  const eta = j.running && Number(j.remaining) > 0
+    ? `预计还需 ${fmtDuration(j.remaining)}${j.etaAt ? ` · ${fmtClock(j.etaAt)} 完成` : ""}`
+    : j.queued
+      ? (j.etaAt ? `排队中 · 预计 ${fmtClock(j.etaAt)} 完成` : "排队中")
+      : "";
+  const meta = `${fmtTime(j.created)} · ${j.done}/${j.total} 个任务点`;
+  const stop = (j.running || j.queued)
+    ? `<button class="tiny danger" data-stop="${esc(j.id)}">停止</button>`
+    : "";
+  const forceStart = j.queued
+    ? `<button class="tiny primary" data-start="${esc(j.id)}" title="不等队列，立即与当前任务同时开始">立即开始</button>`
+    : "";
+  const concurrency = Number(j.concurrency) || 1;
+  const concurrencyPick = (j.running || j.queued)
+    ? `<span class="concurrency-pick" title="该课程同时上报的任务点数，默认 1">并发
+        <select class="tiny-select" data-concurrency="${esc(j.id)}">
+          ${[1, 2, 4, 8, 16, 32, 64].map((n) =>
+            `<option value="${n}"${n === concurrency ? " selected" : ""}>${n}</option>`).join("")}
+        </select>
+      </span>`
+    : "";
+  const videos = (j.videos || []).map((v) => {
+    // Timeline coverage is based on accumulated watch time, while the job
+    // resumes from the last playback position. Show both when they differ.
+    const isDoc = v.type === "文档";
+    const watched = Math.max(Number(v.playingTime) || 0, (Number(v.watchTime) || 0) / 1000);
+    const pct = v.duration ? Math.min(100, Math.round((watched / v.duration) * 100)) : 0;
+    const posPct = v.duration ? Math.min(100, Math.round((Number(v.playingTime) || 0) / v.duration * 100)) : 0;
+    const progText = isDoc ? "提交中" : (posPct === pct ? `覆盖 ${pct}%` : `播放 ${posPct}% · 覆盖 ${pct}%`);
+    const cls = v.status === "done" ? "done" : v.status === "failed" ? "failed" : v.status === "skipped" ? "skipped" : v.status === "running" ? "running" : "pending";
+    return `<div class="job-video">
+      <div class="t" title="${esc(v.name)}"><span class="pill">${esc(v.type || "视频")}</span> ${esc(v.name)}</div>
+      <div class="s"><span class="badge ${cls}">${esc(STATUS_TEXT[v.status] || v.status)}</span>
+        ${v.status === "running" ? `<div class="muted" style="font-size:11px">${progText}</div>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+  const logs = (j.logs || []).slice(-120).map((l) =>
+    `<div><span class="t">${esc(l.at)}</span>${esc(l.text)}</div>`).join("");
+  return `<div class="job" data-job-id="${esc(j.id)}">
+    <div class="job-head">
+      <div><div class="title">${esc(j.title)}</div><div class="meta">${meta}${eta ? ` · <span class="eta">${esc(eta)}</span>` : ""}</div></div>
+      <div class="row">${badge} ${concurrencyPick} ${forceStart} ${stop}</div>
+    </div>
+    <div class="job-body">
+      <div class="job-videos">${videos || '<div class="muted" style="padding:12px 14px">暂无任务点</div>'}</div>
+      <div class="job-logs" id="logs-${esc(j.id)}">${logs || '<div class="muted">等待日志…</div>'}</div>
+    </div>
+  </div>`;
+}
+
 function renderJobs() {
   const hint = $("#jobHint");
   const running = state.jobs.filter((j) => j.running).length;
   const queued = state.jobs.filter((j) => j.queued).length;
-  hint.textContent = running
+  const base = running
     ? `${running} 个任务进行中${queued ? `，${queued} 个排队` : ""}`
     : queued ? `${queued} 个任务排队中` : "空闲";
+  const hour = new Date().getHours();
+  const paused = hour >= 23 || hour < 8;
+  hint.textContent = base + (paused ? " · 23:00–08:00 暂停刷课" : "");
+
+  // Rebuilding the list would close an open concurrency dropdown, so wait
+  // until the select loses focus (the change handler blurs it).
+  const focused = document.activeElement;
+  if (focused && focused.matches && focused.matches("[data-concurrency]")) {
+    return;
+  }
 
   const list = state.jobs.filter((j) =>
     !state.jobFilter || j.accountId === state.jobFilter);
@@ -1969,52 +2074,69 @@ function renderJobs() {
     };
   });
 
-  $("#jobList").innerHTML = list.map((j) => {
-    const badge = j.running
-      ? '<span class="badge running">进行中</span>'
-      : j.queued
-        ? '<span class="badge pending">排队中</span>'
-        : j.error
-          ? '<span class="badge failed">已停止</span>'
-          : '<span class="badge done">已结束</span>';
-    const meta = `<span class="acct-chip">${esc(accountLabel(j.accountId))}</span> · ${fmtTime(j.created)} · ${j.done}/${j.total} 个任务点`;
-    const stop = (j.running || j.queued)
-      ? `<button class="tiny danger" data-stop="${esc(j.id)}">停止</button>`
-      : "";
-    const videos = (j.videos || []).map((v) => {
-      // Timeline coverage is based on accumulated watch time, while the job
-      // resumes from the last playback position. Show both when they differ.
-      const isDoc = v.type === "文档";
-      const watched = Math.max(Number(v.playingTime) || 0, (Number(v.watchTime) || 0) / 1000);
-      const pct = v.duration ? Math.min(100, Math.round((watched / v.duration) * 100)) : 0;
-      const posPct = v.duration ? Math.min(100, Math.round((Number(v.playingTime) || 0) / v.duration * 100)) : 0;
-      const progText = isDoc ? "提交中" : (posPct === pct ? `覆盖 ${pct}%` : `播放 ${posPct}% · 覆盖 ${pct}%`);
-      const cls = v.status === "done" ? "done" : v.status === "failed" ? "failed" : v.status === "skipped" ? "skipped" : v.status === "running" ? "running" : "pending";
-      return `<div class="job-video">
-        <div class="t" title="${esc(v.name)}"><span class="pill">${esc(v.type || "视频")}</span> ${esc(v.name)}</div>
-        <div class="s"><span class="badge ${cls}">${esc(STATUS_TEXT[v.status] || v.status)}</span>
-          ${v.status === "running" ? `<div class="muted" style="font-size:11px">${progText}</div>` : ""}
-        </div>
-      </div>`;
-    }).join("");
-    const logs = (j.logs || []).slice(-120).map((l) =>
-      `<div><span class="t">${esc(l.at)}</span>${esc(l.text)}</div>`).join("");
-    return `<div class="job" data-job-id="${esc(j.id)}">
-      <div class="job-head">
-        <div><div class="title">${esc(j.title)}</div><div class="meta">${meta}</div></div>
-        <div class="row">${badge} ${stop}</div>
+  const groups = new Map();
+  for (const j of list) {
+    if (!groups.has(j.accountId)) groups.set(j.accountId, []);
+    groups.get(j.accountId).push(j);
+  }
+  const accountOrder = [];
+  for (const a of state.accounts) {
+    if (groups.has(a.id)) accountOrder.push(a.id);
+  }
+  for (const id of groups.keys()) {
+    if (!accountOrder.includes(id)) accountOrder.push(id);
+  }
+
+  $("#jobList").innerHTML = accountOrder.map((id) => {
+    const jobs = groups.get(id).sort(jobOrder);
+    const active = jobs.filter((j) => j.running || j.queued);
+    const runningCount = active.filter((j) => j.running).length;
+    const queuedCount = active.filter((j) => j.queued).length;
+    const etas = active.map((j) => j.etaAt).filter(Boolean).sort();
+    const etaAt = etas.length ? etas[etas.length - 1] : "";
+    const stateText = runningCount
+      ? `${runningCount} 个任务进行中${queuedCount ? `，${queuedCount} 个排队` : ""}`
+      : queuedCount ? `${queuedCount} 个任务排队中` : "暂无进行中的任务";
+    const summary = `${stateText}${etaAt ? ` · 预计 ${fmtClock(etaAt)} 完成` : ""}`;
+    return `<section class="job-group">
+      <div class="job-group-head">
+        <div class="who">${esc(accountLabel(id))}</div>
+        <div class="muted">${esc(summary)}</div>
       </div>
-      <div class="job-body">
-        <div class="job-videos">${videos || '<div class="muted" style="padding:12px 14px">暂无任务点</div>'}</div>
-        <div class="job-logs" id="logs-${esc(j.id)}">${logs || '<div class="muted">等待日志…</div>'}</div>
-      </div>
-    </div>`;
+      ${jobs.map((j) => jobCardHTML(j)).join("")}
+    </section>`;
   }).join("");
 
   document.querySelectorAll("[data-stop]").forEach((el) => {
     el.onclick = async () => {
       el.disabled = true;
       try { await api(`/api/jobs/${encodeURIComponent(el.dataset.stop)}/stop`, { method: "POST" }); } catch (_) {}
+      await poll(true);
+    };
+  });
+  document.querySelectorAll("[data-start]").forEach((el) => {
+    el.onclick = async () => {
+      el.disabled = true;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(el.dataset.start)}/start`, { method: "POST" });
+      } catch (e) {
+        alert(`立即开始失败：${e.message}`);
+      }
+      await poll(true);
+    };
+  });
+  document.querySelectorAll("[data-concurrency]").forEach((el) => {
+    el.onchange = async () => {
+      const n = Number(el.value) || 1;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(el.dataset.concurrency)}/concurrency`, {
+          method: "POST",
+          body: JSON.stringify({ concurrency: n }),
+        });
+      } catch (e) {
+        alert(`设置并发失败：${e.message}`);
+      }
+      el.blur();
       await poll(true);
     };
   });

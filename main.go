@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/imfiiish/chaoxing/cx"
@@ -32,8 +34,13 @@ func main() {
 	loadDotEnv(".env")
 	port := envOr("PORT", "8090")
 	setupOCR()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	hub = NewHub()
+	hub.RestoreJobs()
 	hub.LoginAll()
+	go hub.SaveJobsLoop(ctx)
 	ocrSolver.start(context.Background())
 
 	mux := http.NewServeMux()
@@ -71,6 +78,8 @@ func main() {
 	mux.HandleFunc("GET /api/jobs", handleJobs)
 	mux.HandleFunc("GET /api/jobs/{id}", handleJob)
 	mux.HandleFunc("POST /api/jobs/{id}/stop", handleStopJob)
+	mux.HandleFunc("POST /api/jobs/{id}/start", handleForceStartJob)
+	mux.HandleFunc("POST /api/jobs/{id}/concurrency", handleJobConcurrency)
 	mux.HandleFunc("GET /api/img", handleImage)
 
 	static, err := fs.Sub(embedded, "web")
@@ -81,10 +90,19 @@ func main() {
 
 	addr := ":" + port
 	log.Printf("超星多账号刷课控制台: http://localhost%s", addr)
-	log.Printf("已加载 %d 个账号，数据保存在 %s", len(hub.List()), accountsFile)
-	if err := http.ListenAndServe(addr, withCORS(mux)); err != nil {
+	log.Printf("已加载 %d 个账号，数据保存在 %s（任务恢复数据 %s）", len(hub.List()), accountsFile, jobsFile)
+
+	srv := &http.Server{Addr: addr, Handler: withCORS(mux)}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	hub.SaveJobs()
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -177,6 +195,7 @@ func handleAddSMSAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	acct.manager.Kick()
 	_ = hub.save()
 	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
 }
@@ -214,6 +233,7 @@ func addCookieAccount(w http.ResponseWriter, wantedPhone, cookies string) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	acct.manager.Kick()
 	_ = hub.save()
 	view := acct.view()
 	writeJSON(w, 200, map[string]any{"ok": true, "account": view})
@@ -253,6 +273,7 @@ func handleAccountCookies(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	acct.manager.Kick()
 	_ = hub.save()
 	writeJSON(w, 200, map[string]any{"ok": true, "account": acct.view()})
 }
@@ -263,6 +284,7 @@ func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "账号不存在")
 		return
 	}
+	hub.SaveJobs()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -276,6 +298,9 @@ func handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, err.Error())
 		return
 	}
+	// Resume jobs that were waiting for a valid session (for example after a
+	// restart where the first login attempt failed).
+	acct.manager.Kick()
 	writeJSON(w, 200, map[string]any{"ok": true, "me": me, "account": acct.view()})
 }
 
@@ -342,6 +367,7 @@ func handleAccountCaptchaSolve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]any{"error": err.Error(), "account": acct.view()})
 		return
 	}
+	acct.manager.Kick()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "account": acct.view()})
 }
 
@@ -811,6 +837,39 @@ func handleStopJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "任务不存在")
 		return
 	}
+	hub.SaveJobs()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleForceStartJob starts a queued job immediately, even while another job
+// of the same account is still running.
+func handleForceStartJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := hub.GetJob(id); !ok {
+		writeErr(w, 404, "任务不存在")
+		return
+	}
+	if err := hub.ForceStartJob(id); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	hub.SaveJobs()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func handleJobConcurrency(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Concurrency int `json:"concurrency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if !hub.SetJobConcurrency(r.PathValue("id"), req.Concurrency) {
+		writeErr(w, 404, "任务不存在")
+		return
+	}
+	hub.SaveJobs()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -826,6 +885,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		ChapterID   int64    `json:"chapterId"`
 		JobIDs      []string `json:"jobIds"`
 		Interval    int      `json:"interval"`
+		Concurrency int      `json:"concurrency"`
 		CourseName  string   `json:"courseName"`
 		AutoResolve bool     `json:"autoResolve"`
 		ReadMinutes int      `json:"readMinutes"`
@@ -862,6 +922,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		ChapterID:   req.ChapterID,
 		JobIDs:      req.JobIDs,
 		Interval:    interval,
+		Concurrency: req.Concurrency,
 		ReadMinutes: req.ReadMinutes,
 	})
 	if err != nil {
@@ -872,6 +933,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	hub.SaveJobs()
 	writeJSON(w, 200, snap)
 }
 

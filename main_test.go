@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imfiiish/chaoxing/cx"
 )
@@ -138,4 +139,52 @@ func TestHubPersistsBothCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFile("password", "new-secret")
+}
+
+func TestJobsPersistAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+	t.Setenv("CX_ACCOUNTS", "")
+	t.Setenv("CX_PHONE", "")
+	t.Setenv("CX_PASSWORD", "")
+
+	h := NewHub()
+	a := h.Add("13800000000", "secret")
+	snaps := []cx.JobSnapshot{{
+		ID: "job-1", AccountID: "13800000000", Title: "课程", Created: time.Now(),
+		CourseID: 1, ClazzID: 2, Cpi: 3, IntervalSeconds: 60,
+		Videos: []cx.VideoJob{{JobID: "v1", Type: "视频", Duration: 600, Status: "running"}},
+	}}
+	if n := a.manager.Restore(a.client, snaps); n != 1 {
+		t.Fatalf("Restore returned %d, want 1", n)
+	}
+	jobsLastJSON = nil
+	h.SaveJobs()
+	if _, err := os.Stat(jobsFile); err != nil {
+		t.Fatalf("jobs.json not written: %v", err)
+	}
+
+	// A fresh hub loads the account and continues the unfinished job.
+	h2 := NewHub()
+	h2.RestoreJobs()
+	snap, ok := h2.GetJob("job-1")
+	if !ok {
+		t.Fatal("restored job missing after reload")
+	}
+	if !snap.Queued || snap.Running {
+		t.Fatalf("restored job = running:%v queued:%v", snap.Running, snap.Queued)
+	}
+	if len(snap.Videos) != 1 || snap.Videos[0].Status != "pending" {
+		t.Fatalf("restored videos = %+v", snap.Videos)
+	}
+	if snap.Remaining <= 0 {
+		t.Fatalf("restored job has no remaining work: %d", snap.Remaining)
+	}
 }

@@ -1,6 +1,7 @@
 package cx
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -274,5 +275,161 @@ func TestStopQueuedJobNeverStarts(t *testing.T) {
 	case got := <-started:
 		t.Fatalf("stopped job %s still started", got)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestClampConcurrency(t *testing.T) {
+	cases := map[int]int{
+		-3: 1, 0: 1, 1: 1, 2: 2, 4: 4, 8: 8, 16: 16, 32: 32, 64: 64, 65: 64, 1000: 64,
+	}
+	for in, want := range cases {
+		if got := clampConcurrency(in); got != want {
+			t.Fatalf("clampConcurrency(%d) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestForceStartBypassesQueue(t *testing.T) {
+	m := NewManager("account")
+	started := make(chan string, 4)
+	release := make(chan struct{})
+
+	add := func(id string, block bool) *Job {
+		j := &Job{ID: id, queued: true, concurrencyChanged: make(chan struct{}, 1)}
+		j.videos = []*VideoJob{{JobID: id, Status: "pending"}}
+		j.run = func() {
+			started <- id
+			if block {
+				<-release
+			}
+		}
+		if err := m.insert(j, map[string]bool{id: true}); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+
+	add("j1", true)
+	add("j2", false)
+	m.dispatch()
+	if got := <-started; got != "j1" {
+		t.Fatalf("first started job = %s, want j1", got)
+	}
+
+	// j2 is queued behind j1 but can be forced to run alongside it.
+	if err := m.ForceStart("j2"); err != nil {
+		t.Fatalf("ForceStart(j2) = %v", err)
+	}
+	select {
+	case got := <-started:
+		if got != "j2" {
+			t.Fatalf("forced job = %s, want j2", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("forced job did not start while j1 was running")
+	}
+
+	// A running/finished job cannot be force-started again.
+	if err := m.ForceStart("j1"); !errors.Is(err, ErrJobNotQueued) {
+		t.Fatalf("ForceStart(running) = %v, want ErrJobNotQueued", err)
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if snap, ok := m.Get("j2"); ok && !snap.Running && !snap.Queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("forced job did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSetConcurrencyClamps(t *testing.T) {
+	m := NewManager("account")
+	j := &Job{ID: "j1", queued: true, concurrencyChanged: make(chan struct{}, 1)}
+	j.run = func() {}
+	if err := m.insert(j, map[string]bool{"v1": true}); err != nil {
+		t.Fatal(err)
+	}
+	if snap, _ := m.Get("j1"); snap.Concurrency != 1 {
+		t.Fatalf("default concurrency = %d, want 1", snap.Concurrency)
+	}
+	m.SetConcurrency("j1", 16)
+	if snap, _ := m.Get("j1"); snap.Concurrency != 16 {
+		t.Fatalf("concurrency = %d, want 16", snap.Concurrency)
+	}
+	m.SetConcurrency("j1", 999)
+	if snap, _ := m.Get("j1"); snap.Concurrency != 64 {
+		t.Fatalf("clamped concurrency = %d, want 64", snap.Concurrency)
+	}
+	m.SetConcurrency("j1", 0)
+	if snap, _ := m.Get("j1"); snap.Concurrency != 1 {
+		t.Fatalf("defaulted concurrency = %d, want 1", snap.Concurrency)
+	}
+	if m.SetConcurrency("missing", 4) {
+		t.Fatal("SetConcurrency(missing) = true")
+	}
+}
+
+func TestRemainingAccountsForConcurrency(t *testing.T) {
+	mk := func(concurrency int) *Job {
+		j := &Job{Concurrency: concurrency}
+		for i := 0; i < 8; i++ {
+			j.videos = append(j.videos, &VideoJob{Type: "视频", Duration: 400, Status: "pending"})
+		}
+		return j
+	}
+	one := mk(1).remainingLocked()
+	// 8 videos * (400 + 2 overhead) seconds sequentially.
+	if one != 8*402 {
+		t.Fatalf("serial remaining = %d, want %d", one, 8*402)
+	}
+	four := mk(4).remainingLocked()
+	// Parallel estimate is total/4 but never less than one task (402).
+	if want := (8*402 + 3) / 4; four != want {
+		t.Fatalf("parallel remaining = %d, want %d", four, want)
+	}
+	if four >= one {
+		t.Fatalf("parallel remaining %d should be less than serial %d", four, one)
+	}
+}
+
+func TestRunJobTerminatesWithHighConcurrency(t *testing.T) {
+	for _, concurrency := range []int{1, 2, 8, 64} {
+		job := &Job{Concurrency: concurrency, concurrencyChanged: make(chan struct{}, 1)}
+		for i := 0; i < 3; i++ {
+			job.videos = append(job.videos, &VideoJob{JobID: "v" + string(rune('a'+i)), Type: "视频", Status: "skipped"})
+		}
+		done := make(chan struct{})
+		go func() {
+			runJob(context.Background(), nil, Course{}, job, time.Second)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("runJob(concurrency=%d) did not terminate", concurrency)
+		}
+		if snap := job.snapshot(); snap.Done != snap.Total || snap.Total != 3 {
+			t.Fatalf("concurrency=%d snapshot = %+v", concurrency, snap)
+		}
+	}
+}
+
+func TestRunJobCancelMarksPendingStopped(t *testing.T) {
+	job := &Job{Concurrency: 4, concurrencyChanged: make(chan struct{}, 1)}
+	for i := 0; i < 5; i++ {
+		job.videos = append(job.videos, &VideoJob{JobID: "v" + string(rune('a'+i)), Type: "视频", Status: "pending"})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	runJob(ctx, nil, Course{}, job, time.Second)
+	for _, v := range job.snapshot().Videos {
+		if v.Status != "stopped" {
+			t.Fatalf("canceled job left video %s as %q", v.JobID, v.Status)
+		}
 	}
 }
