@@ -132,7 +132,10 @@ function accountLabel(id) {
 // ------------------------------------------------------------- utilities
 
 const num = (v, d = 0) => (v === undefined || v === null || v === "" || v === "-" ? d : v);
-const sum = (arr, fn = (x) => x) => (arr || []).reduce((s, x) => s + Number(fn(x) || 0), 0);
+const pctNum = (v) => {
+  const n = parseFloat(String(v === undefined || v === null ? "" : v).replace("%", ""));
+  return Number.isFinite(n) ? n : 0;
+};
 const clamp = (v, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, Number(v) || 0));
 const emptyBox = (t = "暂无数据") => `<div class="muted drawer-empty">${esc(t)}</div>`;
 const statBlock = (label, value, suffix = "") =>
@@ -995,17 +998,9 @@ function tasksShell() {
   const ended = state.course && state.course.state !== 0;
   return `
     <div class="drawer-tools">
-      <label class="inline">视频心跳间隔
-        <select id="interval">
-          <option value="60" selected>60 秒（推荐）</option>
-          <option value="45">45 秒</option>
-          <option value="30">30 秒</option>
-        </select>
-      </label>
-      <label class="toggle" title="对每个已登录账号分别启动同一门课程">
-        <input id="allAccounts" type="checkbox" /> 所有账号一起刷
-      </label>
-      <button id="watchAll" class="primary" ${ended ? "disabled" : ""}>刷完本课程任务点</button>
+      <button id="watchNoQuiz" class="primary" ${ended ? "disabled" : ""}>刷测验以外</button>
+      <button id="watchQuiz" class="ghost" ${ended ? "disabled" : ""}>只刷测验</button>
+      <button id="watchAll" class="primary" ${ended ? "disabled" : ""}>都刷</button>
       <button id="refreshDetail" class="ghost">刷新进度</button>
     </div>
     <div id="detailSummary" class="summary"></div>
@@ -1014,15 +1009,28 @@ function tasksShell() {
 }
 
 function bindTasksShell() {
-  const watchAll = $("#watchAll");
-  if (watchAll) watchAll.onclick = () => {
+  const start = (mode) => {
     const c = state.course;
     if (!c) return;
-    const batch = $("#allAccounts").checked;
-    const who = batch ? `${targetAccounts(true).length} 个账号` : accountLabel(state.accountId);
-    if (!confirm(`在 ${who} 上开始刷《${c.courseName || c.name}》所有未完成任务点，以及已完成但观看时长不足的视频？\n\n每账号同时只刷 1 个任务点；同一账号的多门课程会排队依次执行。视频按真实观看时长累计，补时长会从 00:00 重看，可能跑较久。`)) return;
-    startJob({ chapterId: 0, jobIds: [], batch });
+    const who = accountLabel(state.accountId);
+    const name = c.courseName || c.name;
+    const intro = depth => `每账号同时只处理 1 个任务点；同一账号的多门课程会排队依次执行。${depth}`;
+    const msgs = {
+      watch: `在 ${who} 上开始刷《${name}》测验以外的任务点，以及已完成但观看时长不足的视频？\n\n${intro("视频按真实观看时长累计，补时长会从 00:00 重看，可能跑较久。")}`,
+      quiz: `在 ${who} 上按课程顺序提交《${name}》中未完成的章节测验？\n\n只会提交题库中已有完整答案的测验，没有预制答案或答案不全的会自动跳过；每份测验会按题目数量模拟真人作答时间（约 1–30 分钟），再间隔几十秒提交下一份。`,
+      all: `在 ${who} 上按课程顺序从头到尾依次处理《${name}》？\n\n先刷测验以外的任务点，遇到章节测验时用题库答案提交；没有完整预制答案的测验会跳过，每份测验会模拟真人作答时间后提交，再间隔几十秒继续下一项。`,
+    };
+    if (!confirm(msgs[mode])) return;
+    startJob({ chapterId: 0, jobIds: [], batch: false, mode });
   };
+  [
+    ["#watchNoQuiz", "watch"],
+    ["#watchQuiz", "quiz"],
+    ["#watchAll", "all"],
+  ].forEach(([sel, mode]) => {
+    const btn = $(sel);
+    if (btn) btn.onclick = () => start(mode);
+  });
   const refresh = $("#refreshDetail");
   if (refresh) refresh.onclick = () => reloadDrawerTab("tasks", true);
 }
@@ -1058,7 +1066,6 @@ function paintTasksTab(data) {
     page: Number(data.page) || 1,
     totalPages: Number(data.totalPages) || 1,
     totalUpstreamPages: Number(data.totalUpstreamPages) || 0,
-    pageSize: Number(data.pageSize) || 4,
   };
   state.drawer.taskPage = state.taskPageInfo.page;
   if (!$("#chapterList")) return; // the user switched tabs while loading
@@ -1074,13 +1081,13 @@ function renderTaskPager() {
   const upstream = Number(info.totalUpstreamPages) || 0;
   if (total <= 1) {
     box.innerHTML = upstream
-      ? `<span class="muted">共 ${upstream} 个上游页</span>`
+      ? `<span class="muted">共 ${upstream} 页</span>`
       : "";
     return;
   }
   box.innerHTML = `
     <button class="tiny ghost" id="taskPrev" ${page <= 1 ? "disabled" : ""}>上一页</button>
-    <span>第 <b>${page}</b> / ${total} 页 · 每页 ${info.pageSize || 4} 个上游页（共 ${upstream || "?"} 个）</span>
+    <span>第 <b>${page}</b> / ${total} 页</span>
     <button class="tiny ghost" id="taskNext" ${page >= total ? "disabled" : ""}>下一页</button>`;
   const prev = $("#taskPrev");
   const next = $("#taskNext");
@@ -1123,7 +1130,6 @@ function paintOverviewTab(data) {
   const test = (stats.test && stats.test.data) || {};
   const sign = stats.sign || {};
   const point = stats.point || {};
-  const weekPv = (stats.weekPv && stats.weekPv.data) || {};
   const live = stats.live || {};
   const group = (stats.groupTask && stats.groupTask.data) || {};
   const videoTest = (stats.videoTest && stats.videoTest.data) || {};
@@ -1137,10 +1143,11 @@ function paintOverviewTab(data) {
   const weight = scoreBox.weight || {};
   const weightList = Array.isArray(scoreBox.weightList) ? scoreBox.weightList : [];
   const weightChips = Object.entries(weight)
-    .filter(([k, v]) => WEIGHT_NAME[k] && Number(v) > 0)
+    .filter(([k, v]) => WEIGHT_NAME[k] && pctNum(v) > 0)
     .map(([k, v]) => `<span class="pill">${esc(WEIGHT_NAME[k])} ${num(v)}%</span>`)
     .join("");
   const sectionChips = weightList
+    .filter((x) => pctNum(x.value) > 0)
     .map((x) => `<span class="pill">${esc(x.name)} ${num(x.value)}</span>`)
     .join("");
   const overall = stats.overallScore && !stats.overallScore.error ? stats.overallScore : null;
@@ -1149,7 +1156,7 @@ function paintOverviewTab(data) {
   const overallAvg = (overall && overall.averagePoints) || {};
   const overallKeys = Array.from(new Set([
     ...Object.keys(overallWeights), ...Object.keys(overallMy), ...Object.keys(overallAvg),
-  ])).filter((k) => WEIGHT_NAME[k] || k === "score");
+  ])).filter((k) => k === "score" || (WEIGHT_NAME[k] && pctNum(overallWeights[k]) > 0));
   const overallRows = overallKeys.map((k) => `<tr>
       <td>${esc(k === "score" ? "总分" : (WEIGHT_NAME[k] || k))}</td>
       <td class="num">${num(overallWeights[k])}%</td>
@@ -1160,7 +1167,12 @@ function paintOverviewTab(data) {
     ? `${num(overall.rank)} / ${num(overall.studentCount)}` : "";
   const workDetail = (overall && overall.workDetail) || {};
   const workDetails = Array.isArray(workDetail.details) ? workDetail.details : [];
-  const weightDetail = (overall && Array.isArray(overall.weightDetail)) ? overall.weightDetail : [];
+  const weightDetail = (overall && Array.isArray(overall.weightDetail))
+    ? overall.weightDetail.filter((d) => pctNum(d.weightValue) > 0) : [];
+  const scoreText = num(myScore.score, "-");
+  const hasScore = scoreText !== "-";
+  const hasScoreDetail = !!(overallRows || weightChips || sectionChips || rankText ||
+    workDetails.length || weightDetail.length || hasScore);
   const coursesState = course.state === 0 || course.state === undefined;
   const todos = [
     ...((stats.behindTask && stats.behindTask.data) || []),
@@ -1168,8 +1180,6 @@ function paintOverviewTab(data) {
   ];
   const weekTasks = Array.isArray(weekTask.resultList) ? weekTask.resultList : [];
   const importTasks = Array.isArray(importWeek.resultList) ? importWeek.resultList : [];
-  const pvParts = (weekPv.dates || []).map((d, i) =>
-    `${d}: ${num((weekPv.counts || [])[i])}`).join(" · ");
   const taskListHTML = (list, emptyText) => list.length
     ? `<div class="drawer-list">${list.map((t) => {
         const done = !!(t.isFinish || t.finish);
@@ -1216,7 +1226,6 @@ function paintOverviewTab(data) {
       ${statBlock("签到 (出勤/总数)", `${num(sign.attendanceCount)}<small>/ ${num(sign.allCount)}</small>`)}
       ${statBlock("课程积分", num(point.ponits, num(point.totalActivityScore)))}
       ${point.activityParticipationRate !== undefined ? statBlock("活动参与率", num(point.activityParticipationRate), "%") : ""}
-      ${statBlock("章节学习次数", sum(weekPv.counts), "次")}
       ${stats.live && !stats.live.error ? statBlock("直播观看", num(live.livingTime), "分钟") + statBlock("直播回放", num(live.playbackTime), "分钟") : ""}
       ${stats.cxclass && !stats.cxclass.error ? statBlock("在线课堂", num(cxclass.liveTime), "分钟") + statBlock("课堂回看", num(cxclass.lookBackTime), "分钟") + statBlock("课堂学习", num(cxclass.watchTimeMinutes), "分钟") : ""}
       ${statBlock("分组任务", `${num(group.taskNum)}<small>/ ${num(group.publishTaskNum)}</small>`)}
@@ -1225,25 +1234,21 @@ function paintOverviewTab(data) {
       ${statBlock("作业得分", num(work.workScore, "-"))}
       ${statBlock("综合成绩", num(myScore.score, "-"), "分")}
     </div>
-    ${pvParts ? `<div class="section-title">学习次数</div><div class="drawer-chips">
-      <span class="pill">${esc(pvParts)}</span>
-      ${test.unAllowViewScore ? `<span class="pill">未允许看分 ${num(test.unAllowViewScore)}</span>` : ""}
-    </div>` : ""}
     ${stats.weekTask && !stats.weekTask.error ? `<div class="section-title">本周任务</div>${taskListHTML(weekTasks, "没有本周任务")}` : ""}
     ${stats.importWeekTask && !stats.importWeekTask.error ? `<div class="section-title">重要任务</div>${taskListHTML(importTasks, "没有重要任务")}` : ""}
-    ${scoreBox.showScore || weightChips || sectionChips || overall ? `
+    ${hasScoreDetail ? `
     <div class="section-title">成绩详情</div>
     ${overallRows
       ? `<div class="data-table"><table>
           <thead><tr><th>板块</th><th>权重</th><th>我的得分</th><th>班级平均</th></tr></thead>
           <tbody>${overallRows}</tbody></table></div>`
-      : `<div class="drawer-list"><div class="drawer-row"><div class="grow">
-          <div class="title">综合成绩 ${num(myScore.score, "-")} 分</div>
-          <div class="meta">考核标准 / 各板块权重</div>
-          <div class="drawer-chips">${weightChips || '<span class="muted">暂无权重数据</span>'}</div>
-          <div class="meta" style="margin-top:8px">各板块得分</div>
-          <div class="drawer-chips">${sectionChips || '<span class="muted">暂无分项得分</span>'}</div>
-        </div></div></div>`}
+      : (hasScore || weightChips || sectionChips) ? `<div class="drawer-list"><div class="drawer-row"><div class="grow">
+          ${hasScore ? `<div class="title">综合成绩 ${scoreText} 分</div>` : ""}
+          ${weightChips ? `<div class="meta">考核标准 / 各板块权重</div>
+          <div class="drawer-chips">${weightChips}</div>` : ""}
+          ${sectionChips ? `<div class="meta" style="margin-top:8px">各板块得分</div>
+          <div class="drawer-chips">${sectionChips}</div>` : ""}
+        </div></div></div>` : ""}
     ${rankText ? `<div class="drawer-chips"><span class="pill">综合成绩排名 ${esc(rankText)}</span></div>` : ""}
     ${workDetails.length ? `<div class="section-title">作业加权明细</div>
       <div class="data-table"><table>
@@ -1416,9 +1421,6 @@ async function refreshDetail() {
 
 function renderDetail(summary) {
   const ended = state.course && state.course.state !== 0;
-  const finished = summary.finished || 0;
-  const total = summary.total || 0;
-  const pct = total ? Math.round((finished / total) * 100) : 0;
   const cs = state.courseSummary || {};
   const videoWatched = Number(cs.videoWatchedMinutes) || 0;
   const videoTotal = Number(cs.videoTotalMinutes) || 0;
@@ -1440,24 +1442,9 @@ function renderDetail(summary) {
     ? `<div class="box"><b>${doneTasks}/${totalTasks}</b><span>课程任务点（含测验等）</span></div>
        <div class="box"><b>${resources}</b><span>学习资源</span></div>`
     : "";
-  const workTotal = Number(summary.workTotal) || 0;
-  const workFinished = Number(summary.workFinished) || 0;
-  const workBox = workTotal
-    ? `<div class="box"><b>${workFinished}/${workTotal}</b><span>章节测验（手动完成）</span></div>`
-    : "";
-  const otherTotal = Number(summary.otherTotal) || 0;
-  const otherFinished = Number(summary.otherFinished) || 0;
-  const otherBox = otherTotal
-    ? `<div class="box"><b>${otherFinished}/${otherTotal}</b><span>本页其他任务点（音频 / 图书等）</span></div>`
-    : "";
   $("#detailSummary").innerHTML = `
-    <div class="box"><b>${finished}/${total}</b><span>本页视频 / 文档 / 超链接 / 阅读任务点</span></div>
-    <div class="box"><b>${pct}%</b><span>本页完成率</span></div>
     ${resourceBoxes}
     ${mediaBoxes}
-    ${workBox}
-    ${otherBox}
-    <div class="box"><b>${state.chapters.length}</b><span>本页含任务点章节</span></div>
     <div class="box"><b>${esc(state.course.state === 0 ? "进行中" : "已结束")}</b><span>课程状态</span></div>`;
   renderTaskPager();
 
@@ -1604,7 +1591,7 @@ function renderDetail(summary) {
     el.onclick = () => startJob({
       jobIds: [],
       chapterId: Number(el.dataset.watchChapter),
-      batch: $("#allAccounts").checked,
+      batch: false,
     });
   });
   const readTimeBtn = list.querySelector("[data-readtime]");
@@ -1892,7 +1879,7 @@ function targetAccounts(batch) {
   return ids;
 }
 
-async function startJob({ jobIds = [], chapterId = 0, batch = false, readMinutes = 0 } = {}) {
+async function startJob({ jobIds = [], chapterId = 0, batch = false, readMinutes = 0, mode = "watch" } = {}) {
   const c = state.course;
   if (!c || state.starting) return;
   if (readMinutes > 0) {
@@ -1910,7 +1897,7 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false, readMinutes
   }
   state.starting = true;
   try {
-    const interval = Number($("#interval").value) || 60;
+    const interval = 60;
     const body = {
       courseId: c.courseId,
       clazzId: c.clazzId,
@@ -1921,6 +1908,7 @@ async function startJob({ jobIds = [], chapterId = 0, batch = false, readMinutes
       jobIds,
       autoResolve: batch,
       readMinutes,
+      mode,
     };
     const results = await Promise.allSettled(ids.map((id) =>
       api(acctPath(id, "/jobs"), { method: "POST", body: JSON.stringify(body) })));

@@ -41,6 +41,8 @@ func main() {
 	if err := answerStore.Load(); err != nil {
 		log.Printf("读取 %s 失败，题库本次为空: %v", answersFile, err)
 	}
+	// Bulk quiz jobs reuse the same preset answer bank as the work drawer.
+	cx.WorkAnswerFiller = answerStore.FillWork
 
 	hub = NewHub()
 	hub.RestoreJobs()
@@ -632,7 +634,7 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
-	const upstreamPagesPerView = 4
+	const upstreamPagesPerView = 1
 	taskPage, err := acct.client.TaskPointsPageCached(
 		courseID, clazzID, cpi, page, upstreamPagesPerView)
 	if err != nil {
@@ -901,6 +903,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		CourseName  string   `json:"courseName"`
 		AutoResolve bool     `json:"autoResolve"`
 		ReadMinutes int      `json:"readMinutes"`
+		Mode        string   `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "参数错误")
@@ -936,6 +939,7 @@ func handleAccountStartJob(w http.ResponseWriter, r *http.Request) {
 		Interval:    interval,
 		Concurrency: req.Concurrency,
 		ReadMinutes: req.ReadMinutes,
+		Mode:        req.Mode,
 	})
 	if err != nil {
 		if errors.Is(err, cx.ErrJobConflict) {

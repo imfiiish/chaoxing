@@ -18,9 +18,12 @@ type VideoJob struct {
 	Type        string `json:"type"` // 视频|文档
 	Name        string `json:"name"`
 	JobID       string `json:"jobId"`
-	Duration    int    `json:"duration"`
-	PlayingTime int    `json:"playingTime"`
-	WatchTime   int64  `json:"watchTime"`
+	// WorkID is the numeric work relation for a chapter quiz task point. It is
+	// persisted so a restored quiz job can re-fetch the same work page.
+	WorkID      int64 `json:"workId,omitempty"`
+	Duration    int   `json:"duration"`
+	PlayingTime int   `json:"playingTime"`
+	WatchTime   int64 `json:"watchTime"`
 	// TopUp marks a task point the server already counts as finished but
 	// whose watch time may still be short (for example because an older
 	// build completed it with isdrag=4). It is only set for explicitly
@@ -29,6 +32,10 @@ type VideoJob struct {
 	Status  string `json:"status"` // pending|running|done|skipped|failed|stopped
 	Passed  bool   `json:"passed"`
 	Message string `json:"message"`
+
+	// quizPrepared is set once a quiz has waited its human-like answering time,
+	// so a retry does not sit through the same pause again.
+	quizPrepared bool
 }
 
 type Job struct {
@@ -244,11 +251,27 @@ func (m *Manager) SetConcurrency(id string, n int) bool {
 	}
 	n = clampConcurrency(n)
 	j.mu.Lock()
+	// Quiz submissions must stay sequential, so mixed/quiz jobs ignore any
+	// concurrency increase and keep a single worker.
+	hasQuiz := false
+	for _, v := range j.videos {
+		if isWorkTaskType(v.Type) {
+			hasQuiz = true
+			break
+		}
+	}
+	if hasQuiz {
+		n = 1
+	}
 	j.Concurrency = n
 	j.mu.Unlock()
 	select {
 	case j.concurrencyChanged <- struct{}{}:
 	default:
+	}
+	if hasQuiz {
+		j.log("测验任务按顺序提交，并发保持为 1")
+		return true
 	}
 	j.log("并发调整为 %d", n)
 	return true
@@ -426,6 +449,7 @@ func (j *Job) currentConcurrencyLocked() int {
 const (
 	oneShotEstimate      = 8   // document / hyperlink / read: one request
 	unknownVideoEstimate = 300 // media without a known duration (5 min)
+	quizEstimate         = 180 // quiz: human-like answering time (3 min)
 	taskOverheadEstimate = 2   // API bookkeeping per task point
 )
 
@@ -462,6 +486,8 @@ func (j *Job) remainingLocked() int {
 				secs = unknownVideoEstimate
 			}
 			task = secs
+		} else if isWorkTaskType(v.Type) {
+			task = quizEstimate
 		} else {
 			task = oneShotEstimate
 		}
@@ -568,10 +594,27 @@ type WatchOptions struct {
 	Interval    time.Duration
 	Concurrency int // task points reported in parallel, default 1
 
+	// Mode selects what a bulk course run processes:
+	// "watch" (default) skips quizzes, "quiz" only submits chapter quizzes
+	// that have complete preset answers, "all" does both in course order.
+	Mode string
+
 	// ReadMinutes > 0 starts a 补阅读时长 job for the read task in ChapterID
 	// (JobIDs[0] must be its read-... job id) instead of a normal task job.
 	ReadMinutes int
 }
+
+// Bulk job modes. An empty mode is treated as ModeWatch.
+const (
+	ModeWatch = "watch"
+	ModeQuiz  = "quiz"
+	ModeAll   = "all"
+)
+
+// WorkAnswerFiller applies preset answers to a fetched quiz page and returns
+// how many questions were matched. It is installed by the server so bulk jobs
+// can reuse the local answer bank. A nil filler skips every quiz.
+var WorkAnswerFiller func(courseID int64, courseName string, page *WorkPage) int
 
 // Start creates and launches a background job.
 func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapshot, error) {
@@ -582,6 +625,14 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		opts.Interval = 5 * time.Second
 	}
 	opts.Concurrency = clampConcurrency(opts.Concurrency)
+	if opts.Mode != ModeQuiz && opts.Mode != ModeAll {
+		opts.Mode = ModeWatch
+	}
+	if opts.Mode != ModeWatch {
+		// Quiz submissions and mixed runs must stay in course order; parallel
+		// workers would submit several quizzes at the same time.
+		opts.Concurrency = 1
+	}
 	if opts.ReadMinutes > 0 {
 		return m.startReadTime(c, course, opts)
 	}
@@ -604,10 +655,17 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	title := course.CourseName
+	switch opts.Mode {
+	case ModeQuiz:
+		title += " · 仅测验"
+	case ModeAll:
+		title += " · 全部"
+	}
 	job := &Job{
 		ID:        fmt.Sprintf("job-%d", time.Now().UnixNano()),
 		AccountID: m.ownerID,
-		Title:     course.CourseName,
+		Title:     title,
 		Created:   time.Now(),
 		CourseID:  course.CourseID,
 		ClazzID:   course.ClazzID,
@@ -704,9 +762,16 @@ func needsTopUp(t VideoTask) bool {
 	return watchShortfall(t.WatchTime, t.DurationSeconds) > 0
 }
 
-// buildVideoJobs selects the task points a watch job will process. Hyperlinks,
-// documents and 阅读 points are single-request task points.
+// buildVideoJobs selects the task points a job will process. In watch mode it
+// picks videos, documents, hyperlinks and 阅读 points; quiz mode picks chapter
+// quizzes, and all mode picks both in the course's own chapter/task order.
 func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
+	mode := opts.Mode
+	if mode != ModeQuiz && mode != ModeAll {
+		mode = ModeWatch
+	}
+	includeWatch := mode == ModeWatch || mode == ModeAll
+	includeQuiz := mode == ModeQuiz || mode == ModeAll
 	wanted := map[string]bool{}
 	for _, id := range opts.JobIDs {
 		wanted[id] = true
@@ -721,7 +786,25 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 			if typ == "" {
 				typ = "视频"
 			}
-			if !isWatchableType(typ) {
+			if isWorkTaskType(typ) {
+				if !includeQuiz || t.Finished || t.JobID == "" {
+					continue
+				}
+				if len(wanted) > 0 && !wanted[t.JobID] {
+					continue
+				}
+				videos = append(videos, &VideoJob{
+					ChapterID:   ch.ID,
+					ChapterName: ch.CombineName,
+					Type:        typ,
+					Name:        t.Name,
+					JobID:       t.JobID,
+					WorkID:      t.WorkRelationID,
+					Status:      "pending",
+				})
+				continue
+			}
+			if !includeWatch || !isWatchableType(typ) {
 				continue
 			}
 			if len(wanted) > 0 && !wanted[t.JobID] {
@@ -761,6 +844,107 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 		}
 	}
 	return videos
+}
+
+// isWorkTaskType reports whether a progress item is a chapter quiz/assignment.
+// These are submitted through the work module instead of the heartbeat path.
+func isWorkTaskType(typ string) bool {
+	switch typ {
+	case "章节测验", "测验", "作业":
+		return true
+	}
+	return false
+}
+
+// Quiz submissions are throttled like a person working through the course: a
+// short pause before moving to the next quiz, plus a per-quiz answering time in
+// submitQuiz.
+func quizSubmitGap() time.Duration {
+	return 20*time.Second + time.Duration(rand.IntN(31))*time.Second
+}
+
+// quizThinkTime estimates how long a person would take to read and answer the
+// quiz: opening the page, one pause per question by type, an occasional extra
+// hesitation, clamped to 1-30 minutes.
+func quizThinkTime(questions []WorkQuestion) time.Duration {
+	sec := 20 + rand.IntN(21) // open the page and read the instructions
+	for _, q := range questions {
+		switch q.Type {
+		case 0, 3: // 单选 / 判断
+			sec += 12 + rand.IntN(14)
+		case 1: // 多选
+			sec += 18 + rand.IntN(18)
+		case 2: // 填空
+			sec += 25 + rand.IntN(26)
+		default: // 主观题等
+			sec += 45 + rand.IntN(76)
+		}
+	}
+	sec += rand.IntN(31) // occasional pause
+	if sec < 60 {
+		sec = 60
+	}
+	if sec > 1800 {
+		sec = 1800
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// ErrWorkSkipped marks a quiz task that cannot be auto-submitted (no complete
+// preset answer, already closed, ...). The job records it as skipped instead of
+// retrying or treating it as a failure.
+var ErrWorkSkipped = errors.New("测验已跳过")
+
+// submitQuiz fetches one chapter quiz, fills the preset answers and submits it.
+// Quizzes without a complete answer set are skipped rather than guessed.
+func submitQuiz(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, logf func(string, ...any)) (bool, error) {
+	if WorkAnswerFiller == nil {
+		return false, fmt.Errorf("%w：未配置题库", ErrWorkSkipped)
+	}
+	page, err := c.FetchWork(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID, v.JobID, v.WorkID)
+	if err != nil {
+		return false, fmt.Errorf("读取测验失败: %w", err)
+	}
+	if page.ReadOnly || page.SubmitURL == "" {
+		return false, fmt.Errorf("%w：测验已完成或已截止", ErrWorkSkipped)
+	}
+	if len(page.Questions) == 0 {
+		return false, fmt.Errorf("%w：未解析到题目", ErrWorkSkipped)
+	}
+	matched := WorkAnswerFiller(course.CourseID, course.CourseName, page)
+	answers := make(map[string]string, len(page.Questions))
+	for _, q := range page.Questions {
+		if q.Preset && q.PresetValue != "" {
+			answers[q.ID] = q.PresetValue
+		}
+	}
+	if matched < len(page.Questions) || len(answers) < len(page.Questions) {
+		return false, fmt.Errorf("%w：题库只有 %d/%d 题答案", ErrWorkSkipped, len(answers), len(page.Questions))
+	}
+	if !v.quizPrepared {
+		think := quizThinkTime(page.Questions)
+		logf("  %s 模拟真人作答 %d 秒后提交", shortName(v.Name), int(think/time.Second))
+		if !sleepCtx(ctx, think) {
+			return false, context.Canceled
+		}
+		v.quizPrepared = true
+	}
+	res, err := c.SubmitWork(course.CourseID, course.ClazzID, course.Cpi,
+		v.ChapterID, v.JobID, v.WorkID, answers)
+	if err != nil {
+		return false, err
+	}
+	if !res.OK {
+		msg := res.Msg
+		if msg == "" {
+			msg = "服务端未确认提交"
+		}
+		return false, fmt.Errorf("提交失败: %s", msg)
+	}
+	if !res.Passed {
+		logf("  %s 已提交，但未达到及格线", shortName(v.Name))
+	}
+	return true, nil
 }
 
 // runJob processes the job's task points one after another. The account-wide
@@ -881,12 +1065,15 @@ func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *Vid
 		runOne = completeRead
 	case v.Type == "阅读时长":
 		runOne = completeReadTime
+	case isWorkTaskType(v.Type):
+		runOne = submitQuiz
 	}
 	var passed bool
 	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
 		passed, err = runOne(ctx, c, course, j, v, interval, j.log)
 		if passed || errors.Is(err, ErrChapterLocked) ||
+			errors.Is(err, ErrWorkSkipped) ||
 			errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			break
 		}
@@ -916,6 +1103,9 @@ func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *Vid
 		case errors.Is(err, ErrChapterLocked):
 			v.Status = "skipped"
 			v.Message = "章节未开放（需先完成上一章检测）"
+		case errors.Is(err, ErrWorkSkipped):
+			v.Status = "skipped"
+			v.Message = err.Error()
 		default:
 			v.Status = "failed"
 			v.Message = err.Error()
@@ -932,6 +1122,12 @@ func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *Vid
 		j.log("  %s ! %s", shortName(v.Name), err.Error())
 	} else if passed {
 		j.log("  %s ✓ 已完成", shortName(v.Name))
+	}
+	// Throttle bulk quiz runs: don't fire the next submission immediately.
+	if passed && isWorkTaskType(v.Type) && index < total {
+		if !sleepCtx(ctx, quizSubmitGap()) {
+			return
+		}
 	}
 }
 

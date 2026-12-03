@@ -433,3 +433,73 @@ func TestRunJobCancelMarksPendingStopped(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildVideoJobsQuizModes(t *testing.T) {
+	tasks := []ChapterTasks{
+		{ID: 1, CombineName: "ch1", Tasks: []VideoTask{
+			{Type: "视频", JobID: "v1"},
+			{Type: "章节测验", JobID: "work-1", WorkRelationID: 11},
+			{Type: "章节测验", JobID: "work-done", WorkRelationID: 12, Finished: true},
+		}},
+		{ID: 2, CombineName: "ch2", Tasks: []VideoTask{
+			{Type: "文档", JobID: "d1"},
+			{Type: "作业", JobID: "work-2", WorkRelationID: 13},
+		}},
+	}
+	ids := func(jobs []*VideoJob) []string {
+		out := make([]string, 0, len(jobs))
+		for _, j := range jobs {
+			out = append(out, j.JobID)
+		}
+		return out
+	}
+
+	quiz := buildVideoJobs(tasks, WatchOptions{Mode: ModeQuiz})
+	if got := ids(quiz); len(got) != 2 || got[0] != "work-1" || got[1] != "work-2" {
+		t.Fatalf("quiz jobs = %v", got)
+	}
+	if quiz[0].WorkID != 11 || quiz[1].WorkID != 13 || quiz[0].ChapterID != 1 {
+		t.Fatalf("quiz job fields = %+v", quiz)
+	}
+
+	// All mode follows the course order: video, quiz, document, quiz.
+	all := buildVideoJobs(tasks, WatchOptions{Mode: ModeAll})
+	if got := ids(all); len(got) != 4 || got[0] != "v1" || got[1] != "work-1" ||
+		got[2] != "d1" || got[3] != "work-2" {
+		t.Fatalf("all jobs = %v", got)
+	}
+
+	// Watch mode never picks quizzes.
+	if got := ids(buildVideoJobs(tasks, WatchOptions{Mode: ModeWatch})); len(got) != 2 ||
+		got[0] != "v1" || got[1] != "d1" {
+		t.Fatalf("watch jobs = %v", got)
+	}
+}
+
+func TestQuizThinkTimeBounds(t *testing.T) {
+	cases := []struct {
+		name      string
+		questions []WorkQuestion
+	}{
+		{"none", nil},
+		{"one-choice", []WorkQuestion{{Type: 0}}},
+		{"five-choices", []WorkQuestion{{Type: 0}, {Type: 0}, {Type: 1}, {Type: 2}, {Type: 3}}},
+		{"many", make([]WorkQuestion, 200)},
+	}
+	for _, tc := range cases {
+		for i := 0; i < 50; i++ {
+			d := quizThinkTime(tc.questions)
+			if d < time.Minute || d > 30*time.Minute {
+				t.Fatalf("%s think time = %v, want between 1m and 30m", tc.name, d)
+			}
+		}
+	}
+	// A subjective quiz should take longer than a single choice question.
+	if quizThinkTime([]WorkQuestion{{Type: 0}}) >= quizThinkTime([]WorkQuestion{{Type: 7}}) {
+		t.Fatal("subjective question should take longer than a single-choice question")
+	}
+	gap := quizSubmitGap()
+	if gap < 20*time.Second || gap > 50*time.Second {
+		t.Fatalf("quiz gap = %v", gap)
+	}
+}
