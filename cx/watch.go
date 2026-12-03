@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -512,7 +513,7 @@ func (j *Job) remainingLocked() int {
 			continue
 		}
 		task := 0
-		if isMediaTaskType(v.Type) {
+		if isTimedTaskType(v.Type) {
 			seen := int(v.WatchTime / 1000)
 			// PlayingTime advances every heartbeat while the server credits
 			// watch time at its own pace; the further one is the better guess.
@@ -576,12 +577,19 @@ func IsReadTask(typ string) bool {
 	return typ == "阅读"
 }
 
+// IsLiveTask reports whether a progress task type is a 直播 task point. Live
+// task points are watched as a replay on zhibo.chaoxing.com; the service
+// credits real elapsed time, so a job has to keep reporting for the duration.
+func IsLiveTask(typ string) bool {
+	return typ == "直播"
+}
+
 func isWatchableType(typ string) bool {
 	switch typ {
 	case "视频", "文档", "音频":
 		return true
 	}
-	return IsHyperlinkTask(typ) || IsReadTask(typ)
+	return IsHyperlinkTask(typ) || IsReadTask(typ) || IsLiveTask(typ)
 }
 
 // Manager owns every watch job of one account. By default jobs run strictly
@@ -795,6 +803,11 @@ func isMediaTaskType(typ string) bool {
 	return typ == "视频" || typ == "音频"
 }
 
+// isTimedTaskType marks task points whose duration is spent in real time.
+func isTimedTaskType(typ string) bool {
+	return isMediaTaskType(typ) || IsLiveTask(typ)
+}
+
 // needsTopUp reports whether a finished media task point still lacks watch
 // time. DurationSeconds comes from the progress card's Intro; when it is
 // unknown, only an explicit selection can trigger a top-up.
@@ -874,7 +887,11 @@ func buildVideoJobs(tasks []ChapterTasks, opts WatchOptions) []*VideoJob {
 				// completed by a "drag to the end" request. Explicitly picked
 				// videos are always checked; bulk chapter/course runs only
 				// include the ones whose watch time is visibly short.
-				if isMediaTaskType(typ) && (len(wanted) > 0 || needsTopUp(t)) {
+				if IsLiveTask(typ) {
+					v.Status = "skipped"
+					v.Passed = true
+					v.Message = "已完成"
+				} else if isMediaTaskType(typ) && (len(wanted) > 0 || needsTopUp(t)) {
 					v.TopUp = true
 					v.Message = "已完成，补观看时长"
 				} else {
@@ -1142,6 +1159,8 @@ func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *Vid
 		runOne = completeHyperlink
 	case IsReadTask(v.Type):
 		runOne = completeRead
+	case IsLiveTask(v.Type):
+		runOne = completeLive
 	case v.Type == "阅读时长":
 		runOne = completeReadTime
 	case isWorkTaskType(v.Type):
@@ -1474,6 +1493,189 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 			return false, context.Canceled
 		}
 	}
+}
+
+// liveDefaultRatio is the share of the replay the live module requires before
+// it marks the task point complete (the page uses progressRate = 0.9).
+const liveDefaultRatio = 0.9
+
+// liveTargetMs converts the replay duration and the attachment's rt ratio into
+// the watch-time goal in milliseconds. The zhibo API reports playbackTimelong
+// in milliseconds; Chaoxing's rt is a fraction such as 0.9.
+func liveTargetMs(duration int, rt string) int64 {
+	ratio := liveDefaultRatio
+	if f, err := strconv.ParseFloat(rt, 64); err == nil && f > 0 && f <= 1 {
+		ratio = f
+	}
+	if duration <= 0 {
+		return 0
+	}
+	return int64(float64(duration) * ratio * 1000)
+}
+
+// completeLive watches a 直播 replay through zhibo.chaoxing.com. Unlike a
+// video, the live service credits real elapsed time from saveTimePc
+// heartbeats, so the job has to keep reporting for the replay's duration.
+func completeLive(ctx context.Context, c *Client, course Course, job *Job, v *VideoJob, interval time.Duration, logf func(string, ...any)) (bool, error) {
+	atts, err := c.ChapterAttachments(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID)
+	if err != nil {
+		return false, fmt.Errorf("读取章节资源失败: %w", err)
+	}
+	var att *Attachment
+	for i := range atts {
+		if atts[i].JobID == v.JobID {
+			att = &atts[i]
+			break
+		}
+	}
+	if att == nil {
+		for i := range atts {
+			if atts[i].Type == "live" || atts[i].Module == "insertlive" {
+				att = &atts[i]
+				break
+			}
+		}
+	}
+	if att == nil {
+		return false, errors.New("未找到直播资源（可能需要在学习页手动打开）")
+	}
+	if att.Type != "live" && att.Module != "insertlive" {
+		return false, fmt.Errorf("不支持的直播模块 %s（仅支持 insertlive）", att.Module)
+	}
+
+	info, err := c.LiveInfo(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID, *att)
+	if err != nil {
+		return false, fmt.Errorf("读取直播信息失败: %w", err)
+	}
+	duration := info.Duration
+	if duration <= 0 {
+		duration = v.Duration
+	}
+	if duration <= 0 {
+		return false, errors.New("直播时长未知")
+	}
+	target := liveTargetMs(duration, att.RT)
+	seen := info.PlaybackTime
+	if seen < 0 {
+		seen = 0
+	}
+	job.mu.Lock()
+	v.Duration = duration
+	v.WatchTime = seen
+	v.PlayingTime = int(seen / 1000)
+	job.mu.Unlock()
+	logf("  直播回放时长 %s，已观看 %s，目标 %s",
+		mmss(duration), mmss(int(seen/1000)), mmss(int(target/1000)))
+	if seen >= target {
+		return confirmLiveDone(ctx, c, course, v, logf)
+	}
+	if info.LiveStatus != 4 && info.LiveStatus != 3 {
+		return false, fmt.Errorf("直播尚未结束（状态 %d），暂时不能刷回放", info.LiveStatus)
+	}
+
+	me, err := c.Me()
+	if err != nil {
+		return false, err
+	}
+	// saveTimePc starts a session and credits the real elapsed time until the
+	// last heartbeat. The live module sends one heartbeat every 30 seconds.
+	start := time.Now()
+	baseSeen := seen
+	lastServerSeen := seen
+	lastPoll := time.Now()
+	noProgress := 0
+	first := true
+	for {
+		if ctx.Err() != nil {
+			return false, context.Canceled
+		}
+		if !job.waitActive(ctx, logf) {
+			return false, context.Canceled
+		}
+		if first {
+			if err := c.SaveLiveTime(*att, course.CourseID, me.UID, false); err != nil {
+				return false, fmt.Errorf("直播观看开始失败: %w", err)
+			}
+			start = time.Now()
+			baseSeen = seen
+			first = false
+		}
+		if err := c.SaveLiveTime(*att, course.CourseID, me.UID, true); err != nil {
+			return false, fmt.Errorf("直播观看上报失败: %w", err)
+		}
+
+		// Estimate progress locally for the UI; the authoritative value is
+		// polled from liveinfo below.
+		local := baseSeen + int64(time.Since(start)/time.Millisecond)
+		if local > target {
+			local = target
+		}
+		job.mu.Lock()
+		v.WatchTime = local
+		v.PlayingTime = int(local / 1000)
+		job.mu.Unlock()
+
+		if !sleepCtx(ctx, 30*time.Second) {
+			return false, context.Canceled
+		}
+		now := time.Now()
+		if now.Sub(lastPoll) < 55*time.Second && time.Since(start) < time.Duration(target-baseSeen)*time.Millisecond {
+			continue
+		}
+		latest, err := c.LiveInfo(course.CourseID, course.ClazzID, course.Cpi, v.ChapterID, *att)
+		if err != nil {
+			noProgress++
+			logf("  读取直播进度失败（%v），稍后重试", err)
+			if noProgress >= 10 {
+				return false, fmt.Errorf("连续读取直播进度失败: %w", err)
+			}
+			continue
+		}
+		info = latest
+		lastPoll = now
+		job.mu.Lock()
+		v.WatchTime = info.PlaybackTime
+		v.PlayingTime = int(info.PlaybackTime / 1000)
+		job.mu.Unlock()
+		if info.PlaybackTime >= target {
+			logf("  直播回放已观看 %s（%0.1f%%），等待任务点确认",
+				mmss(int(info.PlaybackTime/1000)), info.Percent)
+			return confirmLiveDone(ctx, c, course, v, logf)
+		}
+		if info.PlaybackTime > lastServerSeen {
+			lastServerSeen = info.PlaybackTime
+			noProgress = 0
+		} else {
+			noProgress++
+			// The live service commits playbackTimelong roughly every five
+			// minutes, so allow several unchanged polls before giving up.
+			if noProgress >= 10 {
+				return false, fmt.Errorf("直播观看时长没有增加（%s / %s），可能被风控或需要在学习页打开一次",
+					mmss(int(info.PlaybackTime/1000)), mmss(int(target/1000)))
+			}
+		}
+		logf("  已观看 %s / %s（%0.1f%%）", mmss(int(info.PlaybackTime/1000)),
+			mmss(int(target/1000)), info.Percent)
+	}
+}
+
+// confirmLiveDone polls the task progress a few times after the live service
+// reports the target watch time. The course progress API can lag behind the
+// live service, so reaching the service's threshold is treated as success.
+func confirmLiveDone(ctx context.Context, c *Client, course Course, v *VideoJob, logf func(string, ...any)) (bool, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		done, found, err := c.TaskPointDone(course.CourseID, course.ClazzID, course.Cpi, v.JobID)
+		if err == nil && found && done {
+			return true, nil
+		}
+		if attempt < 2 && !sleepCtx(ctx, 20*time.Second) {
+			return false, context.Canceled
+		}
+	}
+	if logf != nil {
+		logf("  直播观看已达标，课程任务点状态可能稍后才更新")
+	}
+	return true, nil
 }
 
 // completeDocument finishes a document task point with a single job/document

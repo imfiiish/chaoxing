@@ -43,6 +43,7 @@ const (
 	pdfRef       = mooc1 + "/ananas/modules/pdf/index.html"
 	hyperlinkRef = mooc1 + "/ananas/modules/zt/hyperlink/index-pc.html?v=2026-1125-2028"
 	readRef      = mooc1 + "/ananas/modules/read/indexV2.html?v=2026-0227-1121"
+	zhibo        = "https://zhibo.chaoxing.com"
 
 	userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -1586,25 +1587,35 @@ func statRetryPause(attempt int) {
 // --------------------------------------------------------- data: attachments
 
 type Attachment struct {
-	Type                string         `json:"type"`
-	Name                string         `json:"name"`
-	ObjectID            string         `json:"objectId"`
-	JobID               string         `json:"jobId"`
-	AttDuration         int            `json:"attDuration"`
-	AttDurationEnc      string         `json:"attDurationEnc"`
-	OtherInfo           string         `json:"otherInfo"`
-	MicroTopicID        string         `json:"microTopicId,omitempty"`
-	VideoFaceCaptureEnc string         `json:"videoFaceCaptureEnc"`
-	PlayTime            int64          `json:"playTime"` // milliseconds
-	IsPassed            *bool          `json:"isPassed"`
-	Mid                 string         `json:"mid"`
-	RT                  string         `json:"rt"`
-	JToken              string         `json:"jtoken"`
-	Enc                 string         `json:"enc"`
-	PageNum             int            `json:"pageNum"`
-	Card                int            `json:"card"`
-	Module              string         `json:"module"`
-	Property            map[string]any `json:"-"`
+	Type                string `json:"type"`
+	Name                string `json:"name"`
+	ObjectID            string `json:"objectId"`
+	JobID               string `json:"jobId"`
+	AttDuration         int    `json:"attDuration"`
+	AttDurationEnc      string `json:"attDurationEnc"`
+	OtherInfo           string `json:"otherInfo"`
+	MicroTopicID        string `json:"microTopicId,omitempty"`
+	VideoFaceCaptureEnc string `json:"videoFaceCaptureEnc"`
+	PlayTime            int64  `json:"playTime"` // milliseconds
+	IsPassed            *bool  `json:"isPassed"`
+	Mid                 string `json:"mid"`
+	RT                  string `json:"rt"`
+	JToken              string `json:"jtoken"`
+	Enc                 string `json:"enc"`
+	PageNum             int    `json:"pageNum"`
+	Card                int    `json:"card"`
+	Module              string `json:"module"`
+	// Live replay fields (insertlive module). LiveID is the numeric id used by
+	// the zhibo playback page; StreamName/VDoid identify the recorded stream.
+	LiveID      int64          `json:"liveId,omitempty"`
+	StreamName  string         `json:"streamName,omitempty"`
+	VDoid       string         `json:"vdoid,omitempty"`
+	LiveSetEnc  string         `json:"liveSetEnc,omitempty"`
+	LiveDragEnc string         `json:"liveDragEnc,omitempty"`
+	LiveSwDsEnc string         `json:"liveSwDsEnc,omitempty"`
+	AuthEnc     string         `json:"authEnc,omitempty"`
+	AID         int64          `json:"aid,omitempty"`
+	Property    map[string]any `json:"-"`
 }
 
 func (a Attachment) Passed() bool { return a.IsPassed != nil && *a.IsPassed }
@@ -1763,6 +1774,11 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		Mid:                 strOf(m["mid"]),
 		JToken:              strOf(m["jtoken"]),
 		Enc:                 strOf(m["enc"]),
+		LiveSetEnc:          firstStr(m, "liveSetEnc"),
+		LiveDragEnc:         firstStr(m, "liveDragEnc"),
+		LiveSwDsEnc:         firstStr(m, "liveSwDsEnc"),
+		AuthEnc:             firstStr(m, "authEnc"),
+		AID:                 int64Of(m["aid"]),
 		Card:                card,
 		Property:            prop,
 	}
@@ -1788,6 +1804,15 @@ func normalizeAttachment(m map[string]any, card int) Attachment {
 		}
 		if a.PageNum == 0 {
 			a.PageNum = int(int64Of(prop["pagenum"]))
+		}
+		if a.LiveID == 0 {
+			a.LiveID = int64Of(prop["liveId"])
+		}
+		if a.StreamName == "" {
+			a.StreamName = strOf(prop["streamName"])
+		}
+		if a.VDoid == "" {
+			a.VDoid = strOf(prop["vdoid"])
 		}
 	}
 	if a.Name == "" {
@@ -2018,6 +2043,128 @@ func (c *Client) markTaskPoint(path, referer, label string, params url.Values) e
 		return fmt.Errorf("%s任务未确认完成", label)
 	}
 	return nil
+}
+
+// LiveInfo is the playback state of one insertlive task point. PlaybackTime
+// and Duration are milliseconds and seconds respectively; PlaybackTime is the
+// accumulated replay watch time the live service credits to this user.
+type LiveInfo struct {
+	Duration     int     `json:"duration"`
+	PlaybackTime int64   `json:"playbackTimelong"`
+	LiveStatus   int     `json:"liveStatus"`
+	IfReview     int     `json:"ifReview"`
+	Percent      float64 `json:"percentValue"`
+	LiveID       int64   `json:"liveId"`
+	StreamName   string  `json:"streamName"`
+	VDoid        string  `json:"vdoid"`
+	U            string  `json:"-"`
+}
+
+// LiveInfo reads the playback page state of a 直播 task point. It uses the
+// same ananas endpoint as the live module (mooc1.chaoxing.com/ananas/live/
+// liveinfo); the numeric liveid is the number after the live- job prefix.
+func (c *Client) LiveInfo(courseID, clazzID, cpi, chapterID int64, att Attachment) (*LiveInfo, error) {
+	liveID := att.LiveID
+	if liveID == 0 {
+		liveID, _ = strconv.ParseInt(strings.TrimPrefix(att.JobID, "live-"), 10, 64)
+	}
+	if liveID == 0 {
+		return nil, errors.New("直播任务缺少 liveId")
+	}
+	me, err := c.Me()
+	if err != nil {
+		return nil, err
+	}
+	params := url.Values{
+		"liveid":      {i64(liveID)},
+		"userid":      {me.UID},
+		"clazzid":     {i64(clazzID)},
+		"knowledgeid": {i64(chapterID)},
+		"courseid":    {i64(courseID)},
+		"jobid":       {att.JobID},
+		"ut":          {"s"},
+	}
+	var out struct {
+		Status bool `json:"status"`
+		Temp   struct {
+			Data LiveInfo `json:"data"`
+		} `json:"temp"`
+		U string `json:"u"`
+	}
+	ref := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
+	if err := c.getJSON(mooc1+"/ananas/live/liveinfo", params, ref, &out); err != nil {
+		return nil, err
+	}
+	if !out.Status {
+		return nil, errors.New("直播信息读取失败")
+	}
+	info := out.Temp.Data
+	info.U = out.U
+	return &info, nil
+}
+
+// SaveLiveTime reports live/replay watching to the zhibo service. The browser
+// calls it once with isStart=false, then every 30 seconds with isStart=true;
+// the service credits real elapsed time, so callers must keep the interval.
+func (c *Client) SaveLiveTime(att Attachment, courseID int64, userID string, isStart bool) error {
+	if att.StreamName == "" || att.VDoid == "" {
+		return errors.New("直播任务缺少流信息")
+	}
+	me, err := c.Me()
+	if err != nil {
+		return err
+	}
+	if userID == "" {
+		userID = me.UID
+	}
+	start := "0"
+	if isStart {
+		start = "1"
+	}
+	params := url.Values{
+		"streamName": {att.StreamName},
+		"vdoid":      {att.VDoid},
+		"userId":     {userID},
+		"isStart":    {start},
+		"t":          {strconv.FormatInt(time.Now().UnixMilli(), 10)},
+		"courseId":   {i64(courseID)},
+	}
+	referer := zhibo
+	if att.LiveID != 0 {
+		referer = fmt.Sprintf("%s/%d", zhibo, att.LiveID)
+	}
+	var out struct {
+		Result int    `json:"result"`
+		Msg    string `json:"msg"`
+	}
+	if err := c.getJSON(zhibo+"/saveTimePc", params, referer, &out); err != nil {
+		return err
+	}
+	if out.Result != 1 {
+		if out.Msg != "" {
+			return errors.New(out.Msg)
+		}
+		return errors.New("直播观看上报未被接受")
+	}
+	return nil
+}
+
+// TaskPointDone re-reads the progress API (bypassing the cache) and reports
+// whether one task point is marked finished. Live task points do not expose a
+// watch time, so completion has to be read from status0.
+func (c *Client) TaskPointDone(courseID, clazzID, cpi int64, jobID string) (done, found bool, err error) {
+	chapters, err := c.taskPoints(courseID, clazzID, cpi)
+	if err != nil {
+		return false, false, err
+	}
+	for _, ch := range chapters {
+		for _, t := range ch.Tasks {
+			if t.JobID == jobID {
+				return t.Finished, true, nil
+			}
+		}
+	}
+	return false, false, nil
 }
 
 func jobCompleteParams(courseID, clazzID, chapterID int64, jobID, jtoken, microTopicID string) url.Values {

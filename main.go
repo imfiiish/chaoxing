@@ -669,12 +669,13 @@ func handleAccountVideos(w http.ResponseWriter, r *http.Request) {
 				t.Type = "视频"
 			}
 			switch {
-			case t.Type == "视频" || t.Type == "文档" || cx.IsHyperlinkTask(t.Type) || cx.IsReadTask(t.Type):
+			case t.Type == "视频" || t.Type == "文档" || cx.IsHyperlinkTask(t.Type) ||
+				cx.IsReadTask(t.Type) || cx.IsLiveTask(t.Type):
 				vids = append(vids, t)
 			case isWorkTask(t):
 				works = append(works, t)
 			default:
-				// 音频 / 图书 / 直播等：展示但不自动刷。
+				// 音频 / 图书等：展示但不自动刷（直播走直播回放心跳）。
 				others = append(others, t)
 			}
 		}

@@ -69,6 +69,86 @@ func TestIsReadTask(t *testing.T) {
 	}
 }
 
+func TestIsLiveTask(t *testing.T) {
+	if !IsLiveTask("直播") {
+		t.Fatal("IsLiveTask(直播) = false")
+	}
+	for _, typ := range []string{"", "视频", "音频", "文档", "阅读", "超链接", "章节测验"} {
+		if IsLiveTask(typ) {
+			t.Fatalf("IsLiveTask(%q) = true", typ)
+		}
+	}
+}
+
+func TestBuildVideoJobsIncludesLive(t *testing.T) {
+	tasks := []ChapterTasks{
+		{ID: 8, CombineName: "8.1、第一次直播", Tasks: []VideoTask{
+			{Type: "直播", JobID: "live-1", DurationSeconds: 3490},
+			{Type: "直播", JobID: "live-done", Finished: true},
+		}},
+	}
+	jobs := buildVideoJobs(tasks, WatchOptions{})
+	if len(jobs) != 1 {
+		t.Fatalf("bulk jobs = %+v", jobs)
+	}
+	if jobs[0].Status != "pending" || jobs[0].Type != "直播" || jobs[0].Duration != 3490 {
+		t.Fatalf("pending live job = %+v", jobs[0])
+	}
+
+	// Explicitly selecting a finished live point must not replay it.
+	jobs = buildVideoJobs(tasks, WatchOptions{JobIDs: []string{"live-done"}})
+	if len(jobs) != 1 || jobs[0].Status != "skipped" || !jobs[0].Passed {
+		t.Fatalf("wanted finished live = %+v", jobs)
+	}
+}
+
+func TestLiveTargetMs(t *testing.T) {
+	cases := []struct {
+		duration int
+		rt       string
+		want     int64
+	}{
+		{3490, "0.9", 3141000},
+		{3490, "", 3141000},
+		{3490, "1", 3490000},
+		{2503, "0.5", 1251500},
+		{3490, "bad", 3141000},
+		{0, "0.9", 0},
+	}
+	for _, c := range cases {
+		if got := liveTargetMs(c.duration, c.rt); got != c.want {
+			t.Fatalf("liveTargetMs(%d, %q) = %d, want %d", c.duration, c.rt, got, c.want)
+		}
+	}
+}
+
+func TestNormalizeLiveAttachment(t *testing.T) {
+	a := normalizeAttachment(map[string]any{
+		"type":        "live",
+		"jobid":       "live-8000292482101802",
+		"liveSetEnc":  "set",
+		"liveDragEnc": "drag",
+		"liveSwDsEnc": "swds",
+		"authEnc":     "auth",
+		"aid":         float64(2444968295),
+		"property": map[string]any{
+			"module":     "insertlive",
+			"liveId":     float64(8000292482101802),
+			"streamName": "LIVENEWstream",
+			"vdoid":      "vdoidstream",
+		},
+	}, 0)
+	if a.Type != "live" || a.Module != "insertlive" || a.LiveID != 8000292482101802 {
+		t.Fatalf("live attachment = %+v", a)
+	}
+	if a.StreamName != "LIVENEWstream" || a.VDoid != "vdoidstream" || a.AID != 2444968295 {
+		t.Fatalf("live stream fields = %+v", a)
+	}
+	if a.LiveSetEnc != "set" || a.LiveDragEnc != "drag" || a.LiveSwDsEnc != "swds" || a.AuthEnc != "auth" {
+		t.Fatalf("live enc fields = %+v", a)
+	}
+}
+
 func TestBuildVideoJobsIncludesOneShotTasks(t *testing.T) {
 	tasks := []ChapterTasks{
 		{ID: 1, CombineName: "ch1", Tasks: []VideoTask{

@@ -3,8 +3,8 @@
 Local Go web console for multiple Chaoxing / Xuexitong accounts. Each account
 logs in independently, keeps its own session and task queue, and courses can run
 in parallel. It automates task points (video, audio, document, hyperlink,
-reading), reads and submits chapter quizzes and course-level assignments, and
-handles risk-control captchas.
+reading, live replay), reads and submits chapter quizzes and course-level
+assignments, and handles risk-control captchas.
 
 All requests go directly to `*.chaoxing.com`; there is no third-party server.
 
@@ -26,8 +26,9 @@ open a course and start its task points.
 
 - **Accounts**: password / SMS-code / cookie login, multiple accounts, isolated
   cookie jars; credentials persist to `accounts.json`.
-- **Task points**: video, audio, document, hyperlink and reading; single task
-  point, one chapter, or the whole course.
+- **Task points**: video, audio, document, hyperlink, reading and live replay;
+  single task point, one chapter, or the whole course. Live replay runs in real
+  time because the live service credits elapsed watch time.
 - **Queue and concurrency**: one queue per account, per-course concurrency
   1–64, forced start, ETA, nightly pause 23:00–08:00, resume after restart.
 - **Reading minutes**: background `readlog` heartbeats top up the reading time a

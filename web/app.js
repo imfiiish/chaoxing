@@ -1463,7 +1463,7 @@ function renderDetail(summary) {
       </div>`
     : "";
   if (!state.chapters.length) {
-    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 超链接 / 阅读 / 章节测验），或需要先登录/刷新。</div>`;
+    list.innerHTML = `<div class="muted">这个课程还没有任务点（视频 / 文档 / 超链接 / 阅读 / 直播 / 章节测验），或需要先登录/刷新。</div>`;
     return;
   }
   const workByJob = new Map();
@@ -1473,6 +1473,7 @@ function renderDetail(summary) {
       const isDoc = v.type === "文档";
       const isLink = v.type === "超链接";
       const isRead = v.type === "阅读";
+      const isLive = v.type === "直播";
       const oneShot = isDoc || isLink || isRead;
       const kind = isLink ? "超链接" : isRead ? "阅读" : "文档";
       const prog = Math.max(0, Math.min(100, Number(v.progress) || 0));
@@ -1484,7 +1485,9 @@ function renderDetail(summary) {
         ? ` · 完成于 ${v.completeTime}` : "";
       const meta = (oneShot
         ? (v.finished ? `${kind}任务点已完成` : `${kind}任务点待完成`)
-        : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看")) + complete;
+        : isLive
+          ? (v.finished ? "直播任务点已完成" : "直播回放待观看")
+          : (v.watchTimeText ? `已观看 ${esc(v.watchTimeText)}` : "未观看")) + complete;
       const action = v.finished
         ? (short && !ended
           ? `<button class="tiny primary" data-watch-one="${esc(v.jobId)}" data-chapter="${ch.id}">补时长</button>`

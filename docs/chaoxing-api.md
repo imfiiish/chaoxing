@@ -161,6 +161,89 @@ The older `insertread` module (`/ananas/modules/read/index.html`) is a different
 flow: its iframe opens `/mooc-ans/api/work?api=1&workId=&jobid=&needRedirect=true&type=read`,
 so the `job/readv2` completion above only applies to `insertreadV2`.
 
+
+## Live replay task points: insertlive
+
+A 直播 task point (`insertlive`) is watched on `zhibo.chaoxing.com`; there is
+no one-shot completion request. The course task flips to finished only after
+the live service accumulates enough replay watch time.
+
+### Attachment
+
+The progress API reports these as `type: "直播"` with a `live-<id>` job id.
+The chapter card carries the playback parameters:
+
+```json
+{
+  "type": "live",
+  "jobid": "live-8000292482101802",
+  "otherInfo": "nodeId_1264422222-cpi_499714365",
+  "authEnc": "...",
+  "liveSetEnc": "...",
+  "liveDragEnc": "...",
+  "liveSwDsEnc": "...",
+  "aid": 2444968295,
+  "enc": "...",
+  "property": {
+    "module": "insertlive",
+    "title": "形势与政策 第一次直播",
+    "liveId": 8000292482101802,
+    "streamName": "LIVENEW...",
+    "vdoid": "vdoid...",
+    "jobid": "live-8000292482101802",
+    "live": true
+  }
+}
+```
+
+### Playback state: ananas/live/liveinfo
+
+```
+GET https://mooc1.chaoxing.com/ananas/live/liveinfo
+    ?liveid=<property.liveId>&userid=<defaults.userid>
+    &clazzid=&knowledgeid=&courseid=&jobid=<live-...>&ut=s
+```
+
+The response has `temp.data`:
+
+| Field | Meaning |
+| --- | --- |
+| `duration` | Replay length in seconds |
+| `playbackTimelong` | Watch time this user has accumulated, **milliseconds** |
+| `percentValue` | `playbackTimelong / duration` as 0-100 |
+| `liveStatus` | `4` means the live has ended (replay is available) |
+| `ifReview` | `0` for replay, `1` when review is disabled |
+| `liveId` | Internal live id used by `zhibo` (different from `property.liveId`) |
+| `u` (top level) | Token used by `zhibo` watch-position calls |
+
+Task-point completion is based on the live module's `rt` ratio, normally `0.9`:
+the target is `duration * rt`.
+
+### Watch heartbeats: zhibo saveTimePc
+
+The playback page calls this once with `isStart=0`, then every 30 seconds with
+`isStart=1`:
+
+```
+GET https://zhibo.chaoxing.com/saveTimePc
+    ?streamName=<property.streamName>&vdoid=<property.vdoid>
+    &userId=<defaults.userid>&isStart=0|1&t=<unix ms>&courseId=<courseid>
+```
+
+`t` is a millisecond timestamp. The service credits **real elapsed time**
+between heartbeats, not a submitted watch position, so a replay cannot be
+fast-forwarded by sending a large `t` or by calling the endpoint in a tight
+loop. Heartbeats must continue for the remaining duration. Watch time is
+cumulative per user and the service returns:
+
+```json
+{"result":1,"msg":"","data":{"accepted":true,"live":{"livestatus":4,"playback":true,"duration":3490}}}
+```
+
+The playback page also sends `/apis/live/put/watchMoment` for local resume
+position, but it does not add watch time. `/mooc-ans/live/relation` only records
+the course/live relation and is not needed for the replay watch-time path.
+
 ## Reading minutes: multimedia/readlog
 
 Completing a 阅读 task point (`job/readv2`) only flips the task-point status.
