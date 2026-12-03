@@ -998,9 +998,9 @@ function tasksShell() {
   const ended = state.course && state.course.state !== 0;
   return `
     <div class="drawer-tools">
-      <button id="watchNoQuiz" class="primary" ${ended ? "disabled" : ""}>刷测验以外</button>
-      <button id="watchQuiz" class="ghost" ${ended ? "disabled" : ""}>只刷测验</button>
-      <button id="watchAll" class="primary" ${ended ? "disabled" : ""}>都刷</button>
+      <button id="watchNoQuiz" class="primary" ${ended ? "disabled" : ""}>仅视频</button>
+      <button id="watchQuiz" class="ghost" ${ended ? "disabled" : ""}>仅测验</button>
+      <button id="watchAll" class="primary" ${ended ? "disabled" : ""}>全部</button>
       <button id="refreshDetail" class="ghost">刷新进度</button>
     </div>
     <div id="detailSummary" class="summary"></div>
@@ -1017,8 +1017,8 @@ function bindTasksShell() {
     const intro = depth => `每账号同时只处理 1 个任务点；同一账号的多门课程会排队依次执行。${depth}`;
     const msgs = {
       watch: `在 ${who} 上开始刷《${name}》测验以外的任务点，以及已完成但观看时长不足的视频？\n\n${intro("视频按真实观看时长累计，补时长会从 00:00 重看，可能跑较久。")}`,
-      quiz: `在 ${who} 上按课程顺序提交《${name}》中未完成的章节测验？\n\n只会提交题库中已有完整答案的测验，没有预制答案或答案不全的会自动跳过；每份测验会按题目数量模拟真人作答时间（约 1–30 分钟），再间隔几十秒提交下一份。`,
-      all: `在 ${who} 上按课程顺序从头到尾依次处理《${name}》？\n\n先刷测验以外的任务点，遇到章节测验时用题库答案提交；没有完整预制答案的测验会跳过，每份测验会模拟真人作答时间后提交，再间隔几十秒继续下一项。`,
+      quiz: `在 ${who} 上按课程顺序提交《${name}》中未完成的章节测验？\n\n${intro("只会提交题库中已有完整答案的测验，没有预制答案或答案不全的会自动跳过；每份测验会按题目数量模拟真人作答时间（约 1–30 分钟），再间隔几十秒提交下一份。")}`,
+      all: `在 ${who} 上按课程顺序从头到尾依次处理《${name}》？\n\n${intro("先刷测验以外的任务点，遇到章节测验时用题库答案提交；没有完整预制答案的测验会跳过，每份测验会模拟真人作答时间后提交，再间隔几十秒继续下一项。")}`,
     };
     if (!confirm(msgs[mode])) return;
     startJob({ chapterId: 0, jobIds: [], batch: false, mode });
@@ -2008,6 +2008,9 @@ function jobCardHTML(j) {
   const forceStart = j.queued
     ? `<button class="tiny primary" data-start="${esc(j.id)}" title="不等队列，立即与当前任务同时开始">立即开始</button>`
     : "";
+  const forceActive = (j.running || j.queued) && j.paused
+    ? `<button class="tiny primary" data-force-active="${esc(j.id)}" title="忽略夜间暂停，立即继续刷课">强行开始</button>`
+    : "";
   const concurrency = Number(j.concurrency) || 1;
   const concurrencyPick = (j.running || j.queued)
     ? `<span class="concurrency-pick" title="该课程同时上报的任务点数，默认 1">并发
@@ -2038,7 +2041,7 @@ function jobCardHTML(j) {
   return `<div class="job" data-job-id="${esc(j.id)}">
     <div class="job-head">
       <div><div class="title">${esc(j.title)}</div><div class="meta">${meta}${eta ? ` · <span class="eta">${esc(eta)}</span>` : ""}</div></div>
-      <div class="row">${badge} ${concurrencyPick} ${forceStart} ${stop}</div>
+      <div class="row">${badge} ${concurrencyPick} ${forceActive} ${forceStart} ${stop}</div>
     </div>
     <div class="job-body">
       <div class="job-videos">${videos || '<div class="muted" style="padding:12px 14px">暂无任务点</div>'}</div>
@@ -2056,7 +2059,7 @@ function renderJobs() {
     : queued ? `${queued} 个任务排队中` : "空闲";
   const hour = new Date().getHours();
   const paused = hour >= 23 || hour < 8;
-  hint.textContent = base + (paused ? " · 23:00–08:00 暂停刷课" : "");
+  hint.textContent = base + (paused ? " · 23:00–08:00 暂停刷课（任务上可点“强行开始”）" : "");
 
   // Rebuilding the list would close an open concurrency dropdown, so wait
   // until the select loses focus (the change handler blurs it).
@@ -2137,6 +2140,17 @@ function renderJobs() {
         await api(`/api/jobs/${encodeURIComponent(el.dataset.start)}/start`, { method: "POST" });
       } catch (e) {
         alert(`立即开始失败：${e.message}`);
+      }
+      await poll(true);
+    };
+  });
+  document.querySelectorAll("[data-force-active]").forEach((el) => {
+    el.onclick = async () => {
+      el.disabled = true;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(el.dataset.forceActive)}/force-active`, { method: "POST" });
+      } catch (e) {
+        alert(`强行开始失败：${e.message}`);
       }
       await poll(true);
     };

@@ -196,3 +196,39 @@ func TestSetPauseWindowRejectsOutOfRange(t *testing.T) {
 		t.Fatal("SetPauseWindow(23, -1) should fail")
 	}
 }
+
+func TestJobWaitActiveHonorsForceActive(t *testing.T) {
+	now := time.Now()
+	usePauseWindow(t, now.Hour(), (now.Hour()+1)%24)
+	job := &Job{ForceActive: true, forceCh: make(chan struct{}, 1)}
+	if !job.waitActive(context.Background(), nil) {
+		t.Fatal("forced job should not wait for the pause window")
+	}
+}
+
+func TestForceActiveWakesPausedJob(t *testing.T) {
+	now := time.Now()
+	usePauseWindow(t, now.Hour(), (now.Hour()+1)%24)
+	m := NewManager("acct")
+	job := &Job{ID: "j1", running: true, forceCh: make(chan struct{}, 1)}
+	m.jobs[job.ID] = job
+
+	done := make(chan bool, 1)
+	go func() { done <- job.waitActive(context.Background(), nil) }()
+	time.Sleep(50 * time.Millisecond)
+
+	if err := m.ForceActive(job.ID); err != nil {
+		t.Fatalf("ForceActive = %v", err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("waitActive returned false after ForceActive")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ForceActive did not wake the paused job")
+	}
+	if !job.snapshot().ForceActive {
+		t.Fatal("snapshot should report forceActive")
+	}
+}

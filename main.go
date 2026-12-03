@@ -91,6 +91,7 @@ func main() {
 	mux.HandleFunc("GET /api/jobs/{id}", handleJob)
 	mux.HandleFunc("POST /api/jobs/{id}/stop", handleStopJob)
 	mux.HandleFunc("POST /api/jobs/{id}/start", handleForceStartJob)
+	mux.HandleFunc("POST /api/jobs/{id}/force-active", handleForceActiveJob)
 	mux.HandleFunc("POST /api/jobs/{id}/concurrency", handleJobConcurrency)
 	mux.HandleFunc("GET /api/img", handleImage)
 
@@ -864,6 +865,21 @@ func handleForceStartJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := hub.ForceStartJob(id); err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	hub.SaveJobs()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleForceActiveJob lets a running job ignore the nightly pause window.
+func handleForceActiveJob(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := hub.GetJob(id); !ok {
+		writeErr(w, 404, "任务不存在")
+		return
+	}
+	if err := hub.ForceActiveJob(id); err != nil {
 		writeErr(w, 409, err.Error())
 		return
 	}

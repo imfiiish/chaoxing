@@ -445,7 +445,11 @@ func (h *Hub) Jobs() []cx.JobSnapshot {
 			if !j.Running {
 				continue
 			}
-			j.EtaAt = cx.FinishAfter(now, j.Remaining)
+			if j.ForceActive {
+				j.EtaAt = now.Add(time.Duration(j.Remaining) * time.Second)
+			} else {
+				j.EtaAt = cx.FinishAfter(now, j.Remaining)
+			}
 			if j.EtaAt.After(base) {
 				base = j.EtaAt
 			}
@@ -457,7 +461,11 @@ func (h *Hub) Jobs() []cx.JobSnapshot {
 				continue
 			}
 			wait += j.Remaining
-			j.EtaAt = cx.FinishAfter(base, wait)
+			if j.ForceActive {
+				j.EtaAt = base.Add(time.Duration(wait) * time.Second)
+			} else {
+				j.EtaAt = cx.FinishAfter(base, wait)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
@@ -493,6 +501,16 @@ func (h *Hub) ForceStartJob(id string) error {
 	for _, a := range h.List() {
 		if _, ok := a.manager.Get(id); ok {
 			return a.manager.ForceStart(id)
+		}
+	}
+	return cx.ErrJobNotFound
+}
+
+// ForceActiveJob makes an active job ignore the nightly pause window.
+func (h *Hub) ForceActiveJob(id string) error {
+	for _, a := range h.List() {
+		if _, ok := a.manager.Get(id); ok {
+			return a.manager.ForceActive(id)
 		}
 	}
 	return cx.ErrJobNotFound

@@ -62,11 +62,16 @@ type Job struct {
 	// concurrencyChanged so runJob can grow or shrink its worker pool.
 	Concurrency int `json:"concurrency,omitempty"`
 
+	// ForceActive lets this job keep reporting during the nightly pause window
+	// after the user clicks 强行开始. It is persisted with the job.
+	ForceActive bool `json:"forceActive,omitempty"`
+
 	mu                 sync.Mutex
 	running            bool
 	queued             bool
 	cancel             context.CancelFunc
 	concurrencyChanged chan struct{}
+	forceCh            chan struct{}
 	// run executes the job. It is installed by Start/startReadTime and only
 	// called by Manager.dispatch/ForceStart.
 	run    func()
@@ -102,6 +107,11 @@ type JobSnapshot struct {
 	ReadElapsed     int `json:"readElapsed,omitempty"` // seconds
 	IntervalSeconds int `json:"intervalSeconds,omitempty"`
 	Concurrency     int `json:"concurrency"`
+
+	// ForceActive reports that the nightly pause is bypassed for this job, and
+	// Paused reports that the pause window is active right now.
+	ForceActive bool `json:"forceActive,omitempty"`
+	Paused      bool `json:"paused,omitempty"`
 
 	// Remaining is the estimated number of active seconds left (videos use
 	// their duration minus credited watch time). EtaAt is filled by Hub and is
@@ -239,6 +249,34 @@ func (m *Manager) ForceStart(id string) error {
 	return nil
 }
 
+// ForceActive makes an active job ignore the nightly pause window, so a paused
+// task can keep reporting after the user clicks 强行开始.
+func (m *Manager) ForceActive(id string) error {
+	m.mu.Lock()
+	j := m.jobs[id]
+	m.mu.Unlock()
+	if j == nil {
+		return ErrJobNotFound
+	}
+	j.mu.Lock()
+	if !j.running && !j.queued {
+		j.mu.Unlock()
+		return ErrJobNotQueued
+	}
+	already := j.ForceActive
+	j.ForceActive = true
+	j.mu.Unlock()
+	if already {
+		return nil
+	}
+	select {
+	case j.forceCh <- struct{}{}:
+	default:
+	}
+	j.log("强行开始：忽略 %s 夜间暂停", PauseWindowLabel())
+	return nil
+}
+
 // SetConcurrency changes how many task points a job reports in parallel. The
 // change is picked up by a running job's scheduler before it launches the next
 // task point.
@@ -324,9 +362,11 @@ func (m *Manager) Restore(c *Client, snaps []JobSnapshot) int {
 			ReadElapsed:     time.Duration(snap.ReadElapsed) * time.Second,
 			IntervalSeconds: snap.IntervalSeconds,
 			Concurrency:     clampConcurrency(snap.Concurrency),
+			ForceActive:     snap.ForceActive,
 			queued:          true,
 
 			concurrencyChanged: make(chan struct{}, 1),
+			forceCh:            make(chan struct{}, 1),
 		}
 		if job.ID == "" {
 			job.ID = fmt.Sprintf("job-%d", time.Now().UnixNano())
@@ -429,6 +469,7 @@ func (j *Job) snapshot() JobSnapshot {
 		Error: j.err, Videos: vids, Logs: logs, Done: done, Total: len(vids),
 		ReadMinutes: j.ReadMinutes, ReadElapsed: int(j.ReadElapsed / time.Second),
 		IntervalSeconds: j.IntervalSeconds, Concurrency: j.currentConcurrencyLocked(),
+		ForceActive: j.ForceActive, Paused: PausedAt(time.Now()) && !j.ForceActive,
 		Remaining: j.remainingLocked(),
 	}
 }
@@ -677,6 +718,7 @@ func (m *Manager) Start(c *Client, course Course, opts WatchOptions) (*JobSnapsh
 		IntervalSeconds:    int(opts.Interval / time.Second),
 		Concurrency:        opts.Concurrency,
 		concurrencyChanged: make(chan struct{}, 1),
+		forceCh:            make(chan struct{}, 1),
 	}
 	job.run = func() {
 		runJob(ctx, c, course, job, opts.Interval)
@@ -734,6 +776,7 @@ func (m *Manager) startReadTime(c *Client, course Course, opts WatchOptions) (*J
 		IntervalSeconds:    5,
 		Concurrency:        1,
 		concurrencyChanged: make(chan struct{}, 1),
+		forceCh:            make(chan struct{}, 1),
 	}
 	job.run = func() {
 		runJob(ctx, c, course, job, 5*time.Second)
@@ -1026,6 +1069,42 @@ func runJob(ctx context.Context, c *Client, course Course, job *Job, interval ti
 	job.log("任务结束")
 }
 
+// waitActive is waitActive for one job. A job marked ForceActive ignores the
+// nightly pause window and keeps reporting; the force signal also wakes a job
+// that is already waiting for the window to end.
+func (j *Job) waitActive(ctx context.Context, logf func(string, ...any)) bool {
+	paused := false
+	for PausedAt(time.Now()) {
+		j.mu.Lock()
+		forced := j.ForceActive
+		j.mu.Unlock()
+		if forced {
+			return true
+		}
+		if !paused {
+			if logf != nil {
+				logf("  %s 暂停刷课，%s 自动继续（可点“强行开始”）",
+					PauseWindowLabel(), nextActiveStart(time.Now()).Format("15:04"))
+			}
+			paused = true
+		}
+		wait := time.Until(nextActiveStart(time.Now()))
+		if wait <= 0 {
+			continue
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-j.forceCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return true
+}
+
 // processVideo handles one task point, including retries, and records its
 // final status. It is safe to call from several workers at once.
 func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *VideoJob, index, total int, interval time.Duration) {
@@ -1038,7 +1117,7 @@ func (j *Job) processVideo(ctx context.Context, c *Client, course Course, v *Vid
 		j.mu.Unlock()
 		return
 	}
-	if !waitActive(ctx, j.log) {
+	if !j.waitActive(ctx, j.log) {
 		j.mu.Lock()
 		if v.Status == "pending" || v.Status == "running" {
 			v.Status = "stopped"
@@ -1299,7 +1378,7 @@ func watchOne(ctx context.Context, c *Client, course Course, job *Job, v *VideoJ
 		if ctx.Err() != nil {
 			return false, context.Canceled
 		}
-		if !waitActive(ctx, logf) {
+		if !job.waitActive(ctx, logf) {
 			return false, context.Canceled
 		}
 		p := base
@@ -1566,7 +1645,7 @@ func completeReadTime(ctx context.Context, c *Client, course Course, job *Job, v
 		if ctx.Err() != nil {
 			return false, context.Canceled
 		}
-		if !waitActive(ctx, logf) {
+		if !job.waitActive(ctx, logf) {
 			return false, context.Canceled
 		}
 		if err := c.SendReadLog(target, h); err != nil {
