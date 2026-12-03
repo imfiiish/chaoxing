@@ -1,11 +1,36 @@
 package cx
 
 import (
+	"context"
+	"os"
 	"testing"
 	"time"
 )
 
+// TestMain disables the nightly pause for the whole package: tests that run
+// jobs must not depend on the wall clock, otherwise CI fails whenever it runs
+// between 23:00 and 08:00 local time. Tests that need the window enable it
+// explicitly.
+func TestMain(m *testing.M) {
+	if err := SetPauseWindow(0, 0); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+// usePauseWindow enables a pause window for one test and restores the
+// previous setting afterwards.
+func usePauseWindow(t *testing.T, start, end int) {
+	t.Helper()
+	prevStart, prevEnd := PauseStartHour, PauseEndHour
+	if err := SetPauseWindow(start, end); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { PauseStartHour, PauseEndHour = prevStart, prevEnd })
+}
+
 func TestPausedAt(t *testing.T) {
+	usePauseWindow(t, 23, 8)
 	day := time.Date(2024, 5, 1, 0, 0, 0, 0, time.Local)
 	cases := map[int]bool{
 		0: true, 3: true, 7: true, 8: false, 12: false, 22: false, 23: true,
@@ -19,6 +44,7 @@ func TestPausedAt(t *testing.T) {
 }
 
 func TestFinishAfterSkipsPauseWindow(t *testing.T) {
+	usePauseWindow(t, 23, 8)
 	day := time.Date(2024, 5, 1, 0, 0, 0, 0, time.Local)
 	cases := []struct {
 		start time.Time
@@ -123,5 +149,50 @@ func TestRestoreSkipsFinishedJobs(t *testing.T) {
 	}
 	if _, ok := m.Get("stopped"); ok {
 		t.Fatal("user-stopped job should not be restored")
+	}
+}
+
+func TestPausedAtDisabledWindow(t *testing.T) {
+	usePauseWindow(t, 0, 0)
+	for _, hour := range []int{0, 6, 12, 23} {
+		at := time.Date(2024, 5, 1, hour, 0, 0, 0, time.Local)
+		if PausedAt(at) {
+			t.Fatalf("PausedAt(%02d:00) = true with the pause disabled", hour)
+		}
+	}
+	if got := PauseWindowLabel(); got != "" {
+		t.Fatalf("PauseWindowLabel() = %q, want empty", got)
+	}
+	if got := FinishAfter(time.Date(2024, 5, 1, 23, 0, 0, 0, time.Local), 3600); !got.Equal(time.Date(2024, 5, 2, 0, 0, 0, 0, time.Local)) {
+		t.Fatalf("FinishAfter with the pause disabled = %s", got.Format(time.RFC3339))
+	}
+}
+
+func TestWaitActiveHonorsCancelWhilePaused(t *testing.T) {
+	// A window that always contains "now", so the test does not depend on the
+	// time of day.
+	now := time.Now()
+	usePauseWindow(t, now.Hour(), (now.Hour()+1)%24)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan bool, 1)
+	go func() { done <- waitActive(ctx, nil) }()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("waitActive returned true with a canceled context")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitActive did not return after the context was canceled")
+	}
+}
+
+func TestSetPauseWindowRejectsOutOfRange(t *testing.T) {
+	usePauseWindow(t, 23, 8)
+	if err := SetPauseWindow(24, 8); err == nil {
+		t.Fatal("SetPauseWindow(24, 8) should fail")
+	}
+	if err := SetPauseWindow(23, -1); err == nil {
+		t.Fatal("SetPauseWindow(23, -1) should fail")
 	}
 }
