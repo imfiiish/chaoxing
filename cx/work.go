@@ -38,6 +38,13 @@ type WorkQuestion struct {
 	FullScore     float64      `json:"fullScore,omitempty"`
 	CorrectAnswer string       `json:"correctAnswer,omitempty"`
 	Obfuscated    bool         `json:"obfuscated,omitempty"`
+
+	// Preset answers from the local answer bank (answers.json). PresetValue is
+	// already mapped to this page's option values; PresetAnswer keeps the
+	// visible labels for display.
+	Preset       bool   `json:"preset,omitempty"`
+	PresetAnswer string `json:"presetAnswer,omitempty"`
+	PresetValue  string `json:"presetValue,omitempty"`
 }
 
 // WorkPage is a parsed chapter quiz/assignment ready to be rendered and
@@ -58,6 +65,7 @@ type WorkPage struct {
 	FontMissing   int            `json:"fontMissing,omitempty"`
 	FontError     string         `json:"fontError,omitempty"`
 	ReadOnly      bool           `json:"readOnly"`
+	PresetCount   int            `json:"presetCount,omitempty"`
 
 	Fields    map[string]string `json:"-"`
 	SubmitURL string            `json:"-"`

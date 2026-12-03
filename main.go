@@ -37,6 +37,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	answerStore = newAnswerBank(answersFile)
+	if err := answerStore.Load(); err != nil {
+		log.Printf("读取 %s 失败，题库本次为空: %v", answersFile, err)
+	}
+
 	hub = NewHub()
 	hub.RestoreJobs()
 	hub.LoginAll()
@@ -74,6 +79,11 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}", handleWorkPage)
 	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit", handleWorkSubmit)
 	mux.HandleFunc("POST /api/accounts/{id}/jobs", handleAccountStartJob)
+
+	mux.HandleFunc("GET /api/answers", handleAnswers)
+	mux.HandleFunc("POST /api/answers", handleAnswers)
+	mux.HandleFunc("DELETE /api/answers", handleAnswers)
+	mux.HandleFunc("PUT /api/answers", handleAnswers)
 
 	mux.HandleFunc("GET /api/jobs", handleJobs)
 	mux.HandleFunc("GET /api/jobs/{id}", handleJob)
@@ -517,6 +527,7 @@ func handleCourseWorkPage(w http.ResponseWriter, r *http.Request) {
 		writeCXError(w, err)
 		return
 	}
+	applyCourseWorkBank(acct, courseID, clazzID, page)
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -782,6 +793,7 @@ func handleWorkPage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	applyWorkBank(acct, courseID, clazzID, page)
 	writeJSON(w, 200, page)
 }
 

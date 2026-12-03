@@ -449,6 +449,7 @@ footer {
 }
 .work-text:focus { outline: none; border-color: rgba(91, 140, 255, .7); }
 .work-prev { color: var(--muted); font-size: 12px; }
+.work-preset { color: #6ea8fe; font-size: 12px; }
 .work-foot {
   display: flex; align-items: center; justify-content: flex-end; gap: 12px;
   padding: 14px 20px;

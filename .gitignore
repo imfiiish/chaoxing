@@ -4,6 +4,7 @@ accounts.json
 accounts.json.tmp
 jobs.json
 jobs.json.tmp
+answers.json.tmp
 
 # 编译产物
 /chaoxing

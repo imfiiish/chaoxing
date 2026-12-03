@@ -50,6 +50,7 @@ type CourseWorkPage struct {
 	ReadOnly      bool           `json:"readOnly"`
 	FontURL       string         `json:"fontUrl,omitempty"`
 	NeedsFont     bool           `json:"needsFont"`
+	PresetCount   int            `json:"presetCount,omitempty"`
 
 	answerID string
 	enc      string

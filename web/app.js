@@ -1688,12 +1688,16 @@ async function openCourseWork(wrId, w) {
 
 function renderWork(page) {
   $("#workTitle").textContent = page.title || (state.work?.kind === "course" ? "作业" : "章节测验");
+  const questions = page.questions || [];
+  const readOnly = !!page.readOnly;
+  const presetCount = Number(page.presetCount) || questions.filter((q) => q.preset).length;
   const meta = [];
   if (page.status) meta.push(page.status);
   if (page.questionCount) meta.push(`${page.questionCount} 题`);
   if (page.fullScore) meta.push(`满分 ${page.fullScore}`);
   if (page.score) meta.push(`得分 ${page.score}`);
   if (page.fontDecoded) meta.push("已解码反爬字体");
+  if (presetCount) meta.push(`题库预填 ${presetCount}/${questions.length}`);
   $("#workMeta").textContent = meta.join(" · ");
 
   if (page.needsFont && page.fontUrl) {
@@ -1706,12 +1710,10 @@ function renderWork(page) {
     style.textContent = `@font-face{font-family:'cxsecret';src:url(${JSON.stringify(page.fontUrl)});}`;
   }
 
-  const questions = page.questions || [];
-  const readOnly = !!page.readOnly;
   if (!questions.length) {
     $("#workBody").innerHTML = `<div class="msg bad">没有解析到题目，可能是页面结构变化或该测验已被删除。</div>`;
     $("#workSubmit").disabled = true;
-    return;
+        return;
   }
   $("#workBody").innerHTML = questions.map((q, idx) => {
     const font = q.obfuscated ? "cxsecret" : "";
@@ -1725,8 +1727,11 @@ function renderWork(page) {
           `<span>${label}<span class="${font}">${esc(o.text)}</span></span></label>`;
       }).join("");
     } else {
-      opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || "")}" placeholder="请输入答案"${readOnly ? " disabled" : ""}>`;
+      opts = `<input class="work-text" type="text" name="q${esc(q.id)}" value="${esc(q.answer || q.presetValue || "")}" placeholder="请输入答案"${readOnly ? " disabled" : ""}>`;
     }
+    const preset = q.preset
+      ? `<div class="work-preset">题库预制答案：${esc(q.presetAnswer || q.presetValue)}</div>`
+      : "";
     const prev = q.answer
       ? `<div class="work-prev">上次答案：${esc(q.answer)}${q.correct === true ? " ✓" : q.correct === false ? " ✗" : ""}${q.score ? ` · ${q.score} 分` : ""}</div>`
       : "";
@@ -1734,6 +1739,7 @@ function renderWork(page) {
     return `<div class="work-q" data-qid="${esc(q.id)}" data-type="${Number(q.type) || 0}">
       <div class="work-q-head"><span class="pill">${esc(label)}</span><span class="${font}">${idx + 1}. ${esc(q.title)}</span></div>
       <div class="work-opts">${opts}</div>
+      ${preset}
       ${prev}
     </div>`;
   }).join("");
@@ -1752,6 +1758,9 @@ function renderWork(page) {
   } else {
     hint.push("提交后服务端会立即判分；未通过可在允许次数内重做。");
   }
+  if (presetCount) {
+    hint.push(`题库已按题干匹配并预填 ${presetCount} 题，提交前请核对。`);
+  }
   $("#workHint").textContent = hint.join(" ");
 }
 
@@ -1763,19 +1772,38 @@ function closeWork() {
   $("#workMsg").textContent = "";
 }
 
+// presetLabelSet returns the visible option labels stored in the bank. Using
+// labels (not a concatenated submit-value string) keeps every option of a
+// multi-choice answer checked, even when the page shuffles data values.
+function presetLabelSet(q) {
+  if (!q?.preset || q.type === 3) return new Set();
+  return new Set(String(q.presetAnswer || "").toUpperCase().match(/[A-Z]/g) || []);
+}
+
 // The review page shows the visible label (A/B/C/D) for choice questions and
 // 对/错 for judge questions, while the form submits the option's data value.
 function optionSelected(q, o) {
   const answer = String(q.answer || "").trim();
-  if (!answer) return false;
-  if (q.type === 3) {
-    return (o.text && answer.includes(o.text)) || answer === o.value;
+  if (answer) {
+    if (q.type === 3) {
+      return (o.text && answer.includes(o.text)) || answer === o.value;
+    }
+    if (q.type === 0 || q.type === 1) {
+      const label = o.label || "";
+      return label ? answer.includes(label) : answer.includes(o.value);
+    }
+    return answer.includes(o.value);
   }
-  if (q.type === 0 || q.type === 1) {
-    const label = o.label || "";
-    return label ? answer.includes(label) : answer.includes(o.value);
+  const preset = String(q.presetValue || "").trim();
+  if (q.type === 3) return !!preset && preset === o.value;
+  const labels = presetLabelSet(q);
+  if (labels.size) {
+    const label = String(o.label || o.value || "").toUpperCase();
+    return labels.has(label);
   }
-  return answer.includes(o.value);
+  if (!preset) return false;
+  if (q.type === 1) return preset.includes(o.value);
+  return preset === o.value;
 }
 
 function collectWorkAnswers() {

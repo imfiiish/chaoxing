@@ -105,6 +105,7 @@ cd chaoxing
 | 课程 / 任务点 | 按账号读取课程、章节视频 / 文档、完成状态、已观看时长、时间轴覆盖率 |
 | 课程右栏 | 点开课程弹出右侧抽屉，分「概览 / 任务点 / 作业 / 考试 / 章节测验 / 签到 / 互动」7 个标签，按需加载；作业标签可直接打开课程级作业 |
 | 章节测验作答 | 单独列出章节测验 / 作业，显示状态与得分；可在线读题、手动选择答案并提交判分（不猜答案） |
+| 预制答案题库 | 章节测验按「课程 + 测验 + 题干」匹配 `answers.json` 里的预制答案，打开即预填；随机选项按可见 A/B/C/D 映射到提交值 |
 | 课程作业作答 | 作业标签里的课程级作业（`chapterId=0`、无 jobid）也能在线读题、作答并提交；已提交的作业按报告页只读展示答案、对错与得分 |
 | 反爬字体解码 | 章节测验的题目文字用子集字体混淆，服务端按字形比对自动还原成明文，可直接阅读 / 复制 / 交给 AI |
 | 课程完成率 | 课程卡片一次请求批量显示任务点完成数 / 完成率（`stu-job-info`） |
@@ -254,7 +255,8 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | `CX_OCR_TIMEOUT` | `45` | 单次识别超时（秒） |
 
 `accounts.json` 保存所有账号（含密码，权限 `0600`），`jobs.json` 保存未完成任务
-（权限 `0600`），两者都已被 `.gitignore` 忽略。
+（权限 `0600`），两者都已被 `.gitignore` 忽略。`answers.json` 保存预制答案题库，
+是可读的 JSON（同样按 `0600` 原子写入），不含任何登录凭证。
 
 ### 任务队列模型
 
@@ -303,6 +305,10 @@ GET https://mooc1.chaoxing.com/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"题目id":"A"}}` 提交测验 |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}?cpi=` | 读取课程级作业（一页一题全部读完） |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}/submit?cpi=` | `{"answers":{"题目id":"A"}}` 提交课程级作业 |
+| GET | `/api/answers` | 读取预制答案题库（`answers.json` 的解析结果） |
+| POST | `/api/answers` | 新增 / 合并一份测验的预制答案（按题干去重） |
+| DELETE | `/api/answers` | 删除题库条目（`courseId` / `course` / `quiz` / `jobId` / `workId`） |
+| PUT | `/api/answers` | 用请求体整体替换题库（导入） |
 | POST | `/api/accounts/{id}/jobs` | 为该账号启动刷课任务 |
 | GET | `/api/jobs` | 所有账号的任务 |
 | GET | `/api/jobs/{id}` | 单个任务 |
@@ -397,6 +403,57 @@ curl -X POST localhost:8090/api/accounts/13800000000/jobs \
 - **不猜答案。** 需要验证码（`validate status=2`）时会明确报错。
 - 题目中的图片/公式目前只保留文字，可能显示不完整。
 
+### 预制答案题库（answers.json）
+
+章节测验的题目会从题库轮换抽取，选项顺序也会随机打乱，所以答案按**题干**保存，
+值使用页面能看到的标签（`A` / `AB` / `对` / `错`），提交时再由服务端映射成当前页面的
+`data` 值。题库文件与 `accounts.json` 放在同一目录：
+
+```json
+{
+  "version": 1,
+  "entries": [
+    {
+      "courseId": 268046854,
+      "course": "形势与政策（2026年秋）",
+      "quiz": "2.1",
+      "jobId": "work-...",
+      "workId": 56820591,
+      "questions": [
+        {
+          "title": "中国共产党和中国政府能够一茬接着一茬干……",
+          "type": 0,
+          "answer": "C",
+          "options": [{ "label": "A", "text": "……" }]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- 匹配顺序：`jobId` → `workId` → `courseId` → 课程名（忽略空格 / 标点）。
+  同一门课换账号、换 clazzId 后仍能命中；`quiz` 既可以是 `2.1`，也可以是
+  `2.1、制定和实施五年规划……` 这样的完整章节标题。`workId` 一致时优先于标题，
+  所以题库写「1.4、章节测验」、页面显示「第一章」也能命中。
+- 题干匹配会去掉空白和标点，所以从页面复制、手写或从报告页保存的题目都能对上；
+  同一题干重复保存只更新答案，不会产生重复条目。
+- 打开测验时命中的题目会直接预填，标题旁显示「题库预填 x/y」，每题下方标注
+  「题库预制答案」；提交前仍可手动修改。
+- 测验弹窗不提供「保存到题库」按钮；需要新增 / 修改题库时直接编辑 `answers.json`，
+  或调用 `POST /api/answers`（按题干合并，答案使用可见标签）。
+- 已内置 `形势与政策（2026年秋）` 的 `2.1`–`2.4` 四个章节小测（共 20 题），并合并了
+  本机 `~/answer.json` 里 5 个账号、9 门课的历史作答（1154 题），以及 `~/answer.txt` 里
+  陈林《国家安全教育》的作业一 / 作业二（20 题）。合计 **11 门课 / 342 份测验 / 1194 题**。
+- 历史作答统一转换成页面可见标签：提交值（如 `true` / `false`、`B,C,D`）会按题目选项映射回
+  `对` / `错` 或 `A` / `AB`；`~/answer.txt` 的纯文本答案按题号顺序对应到题库题目。
+  题干、选项和 `workId` 从 pi 会话历史及课程接口中还原。
+- 合并的是**当时实际提交的答案**，其中包含未满分的测验，因此只作为预填参考，
+  不要把题库当成标准答案。
+- 提交前请核对答案；抽到题库外的新题时可以在弹窗里手动作答，题库需要另外编辑文件或调用接口补充。
+- 手动编辑 `answers.json` 后重启服务生效。
+- 题库只用于**预填**，不会自动交卷；是否提交仍由使用者确认。
+
 ### 课程级作业（作业标签）
 
 - 进度接口里 `chapterId=0`、没有 `jobid` 的作业（`work-stastics/stu-works` 的
@@ -458,9 +515,9 @@ go test ./...            # 测试：字体解码、答案规范化、接口重�
 ## 当前范围
 
 已实现：**视频任务点 + 文档任务点**（多账号）；章节测验 / 作业的**在线作答与提交**（手动选择答案）；
-风控验证码的**自动识别与提交**（可选 ddddocr）。
+**预制答案题库**（打开测验自动预填）；风控验证码的**自动识别与提交**（可选 ddddocr）。
 
-尚未实现：自动猜答案 / 题库、讨论、签到等写操作。
+尚未实现：自动猜答案（题库需自己准备或从已批阅页面保存）、讨论、签到等写操作。
 
 接口字段备忘见 [`docs/chaoxing-api.md`](docs/chaoxing-api.md)（不含 Cookie / token）。
 
@@ -470,6 +527,7 @@ go test ./...            # 测试：字体解码、答案规范化、接口重�
 chaoxing/
 ├── main.go              HTTP 服务 + 多账号 API + 静态资源
 ├── accounts.go          账号中心 / 持久化 / 全局任务汇总
+├── answers.go           预制答案题库：加载 / 匹配 / 保存 / HTTP API
 ├── ocr.go               验证码自动识别：后台巡检 + 手动接口 + 状态
 ├── cx/
 │   ├── client.go        登录、课程、任务点、章节卡片、文档提交、视频心跳
@@ -485,6 +543,7 @@ chaoxing/
 ├── web/                 控制台前端（embed 进二进制）
 ├── run.sh
 ├── .env.example
+├── answers.json         预制答案题库（可直接编辑 / 提交）
 └── accounts.json        账号密码（运行时生成，已 gitignore）
 ```
 
