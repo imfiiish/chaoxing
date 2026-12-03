@@ -1,9 +1,8 @@
 # Chaoxing API Notes (Task Points)
 
-This file keeps only parameters, fields and interpretation rules. It contains no
-cookies, tokens, accounts or captured request URLs. It was distilled from the
-captures under `chaoxing-dashboard/temp` and trimmed to the scope of this Go
-project.
+This file records only parameters, fields and interpretation rules for the
+Chaoxing endpoints used here. It contains no cookies, tokens, accounts or
+captured request URLs.
 
 ## Document task points: job/document
 
@@ -160,7 +159,7 @@ The progress API reports these as `type: "阅读"` and job IDs prefixed with
 
 The older `insertread` module (`/ananas/modules/read/index.html`) is a different
 flow: its iframe opens `/mooc-ans/api/work?api=1&workId=&jobid=&needRedirect=true&type=read`,
-so this project deliberately only auto-completes `insertreadV2`.
+so the `job/readv2` completion above only applies to `insertreadV2`.
 
 ## Reading minutes: multimedia/readlog
 
@@ -191,10 +190,9 @@ minutes. `stat2/task/s/index` explicitly says **数据次日更新**, so today's
 do not change `累计阅读 X 分钟 / 要求时长 Y 分钟` until the next day. The
 preview page shows the same rule for "您的阅读总时长（当天阅读时长，次日更新）".
 
-This project fills the shortfall with a background job that sends `readlog`
-every 5 seconds, cycling `h` from 0 to `height`, and stops after the requested
-minutes. The task point itself must already be completable through
-`job/readv2`; only `insertreadV2` topics have this readlog context.
+`readlog` is sent while the reading page is open: `h` is the scroll position in
+pixels and `height` the document height. Only `insertreadV2` topics expose this
+readlog context.
 
 ## Document metadata: ananas/status
 
@@ -223,8 +221,8 @@ Document response (excerpt):
 | `status` | Usually `success` |
 
 Note: `pdf` / `http` / `download` are signed media URLs and often return 403
-when opened directly in a browser. Do not expose them to the frontend; showing
-`pagenum`, the file name and similar metadata is enough.
+when opened directly in a browser; `pagenum`, `filename` and similar metadata
+are safe to read.
 
 ## Chapter study page and cards
 
@@ -294,8 +292,8 @@ Taken from `mArg = {...}` embedded in the HTML returned by
 
 ## mArg.attachments: workid (chapter quiz/assignment)
 
-The current project only reads this type and never submits it. The fields stay
-in the attachment parser so the feature can be extended later.
+Attachment for a chapter quiz/assignment. The quiz entry points are described
+under [Chapter quiz / assignment: work flow](#chapter-quiz--assignment-work-flow).
 
 ```json
 {
@@ -406,8 +404,7 @@ In the response HTML:
 
 ## Chapter quiz / assignment: work flow
 
-The project supports **manual answering** of chapter quizzes; it never guesses
-answers. The flow is:
+Endpoints used for reading and submitting chapter quizzes:
 
 ```
 GET  /mooc-ans/work/doHomeWorkNew?...        -> form tokens + questions
@@ -453,9 +450,6 @@ Question markup uses `.TiMu` / `.Zy_TItle` / `.Zy_ulTop`. Each option has a
   looks correct but copying yields garbage.
 - The subset font is a Source Han Sans (Noto Sans CJK) subset, so each glyph can
   be identified by rasterising it and comparing it with a reference CJK font.
-  `cx/font.go` does that on the server and rewrites the question text into plain
-  text (`fontDecoded`, `fontMissing`, `fontError`); the raw `@font-face` is only
-  returned to the browser when decoding is impossible.
 - `selectWorkQuestionYiPiYue` renders the same questions and is also the review
   page (previous answer, `marking_dui` / `marking_cuo`, score). It is not always
   plain text - graded pages can carry the same anti-copy font, so decode
@@ -478,8 +472,8 @@ Entry points:
 - The real work module builds `api/work` with just
   `api=1&workId=&jobid=&originJobId=&needRedirect=true&skipHeader=true`, but a
   replay of exactly that set is rejected (403) for already-attempted quizzes;
-  the extra `knowledgeid/cpi/ut/clazzId/enc/mooc2/courseid/ktoken` this project
-  sends make it 302 reliably, so keep them.
+  the extra `knowledgeid/cpi/ut/clazzId/enc/mooc2/courseid/ktoken` parameters
+  make the 302 reliable.
 - `api/work` 302s to `doHomeWorkNew?...&workId=<numeric>&workAnswerId=<id>`, so
   the redirect target is both the page to parse and the parameter source for the
   review request. `ktoken` comes from `mArg.defaults.ktoken` in
@@ -501,7 +495,7 @@ response has `status`, `msg`, `stuStatus` (`5` = below pass line, redo), `url`
 and `backUrl`.
 
 Limitations: image/formula content is reduced to text; captcha
-(`validate status=2`) is not supported; answer correctness is never guessed.
+(`validate status=2`) is not supported.
 
 ### Progress API rate limit
 
@@ -513,9 +507,8 @@ result), so the only options are pacing and caching:
 - 200–340ms jitter between pages,
 - retry the failed page with a fresh `pEnc` token (re-read `/study-data/index`),
   up to 3 attempts with a 1.5/3/4.5s backoff,
-- 20s in-memory cache per course, and the last good list is served (`stale`)
-  for up to 15 minutes when the API is rate limited; `handleAccountVideos` adds
-  a `warning` field in that case.
+- reuse the last successful page list instead of re-reading the whole course;
+  a second full read within a short window is challenged as well.
 
 ## Course-level assignment (作业 tab): phone work module
 
@@ -583,30 +576,4 @@ GET /mooc-ans/work/phone/selectWorkQuestionYiPiYue?courseId=&classId=&workAnswer
   `得<span class="font40"> N </span>分`. There is no `submitTest` form, so a
   missing form on the paper page means "submitted - read the report instead".
 - A redoable attempt uses `doHomeWork?...&status=1&workAnswerId=` (the redo
-  entry) and answers "不允许重做" when no attempts are left; the report path is
-  preferred so the console never re-submits a graded assignment.
-
-## Implementation map
-
-| Capability | Code |
-| --- | --- |
-| Document attachment parsing (`jtoken` / `pageNum`) | `cx/client.go` `normalizeAttachment` |
-| Document task-point submission | `cx/client.go` `MarkDocument` |
-| Hyperlink task-point submission | `cx/client.go` `MarkHyperlink` |
-| Hyperlink task execution / job selection | `cx/watch.go` `completeHyperlink` / `buildVideoJobs` |
-| Reading task-point submission (`job/readv2`) | `cx/client.go` `MarkRead` |
-| Reading task execution | `cx/watch.go` `completeRead` |
-| Reading-time context (preview + portal) | `cx/client.go` `ReadTimeTarget` |
-| Reading-time heartbeat (`multimedia/readlog`) | `cx/client.go` `SendReadLog` |
-| Reading-time job | `cx/watch.go` `startReadTime` / `completeReadTime` |
-| Document task execution | `cx/watch.go` `completeDocument` |
-| Course completion rate | `cx/client.go` `StuJobInfo` + `main.go` `handleAccountCourses` |
-| Task list pacing / cache / stale fallback | `cx/client.go` `taskPoints` / `TaskPointsCached` |
-| Course task/resource totals | `cx/client.go` `CourseSummary` + `handleAccountVideos` |
-| Quiz/assignment fetch + plain-text merge | `cx/work.go` `FetchWork` |
-| Knowledge-point quiz entry point (`api/work`) | `cx/work.go` `fetchWorkViaAPI` |
-| Anti-copy subset font decoding | `cx/font.go` `decodeWorkFont` / `deobfuscateWork` |
-| Quiz answer normalization + submit | `cx/work.go` `SubmitWork` / `buildWorkSubmitForm` |
-| Course-level assignment (phone work module) | `cx/coursework.go` `CourseWorks` / `FetchCourseWork` / `SubmitCourseWork` |
-| Quiz API endpoints | `main.go` `handleWorkPage` / `handleWorkSubmit` |
-| Quiz UI | `web/app.js` `openWork` / `renderWork` / `submitWork` |
+  entry) and answers "不允许重做" when no attempts are left.
