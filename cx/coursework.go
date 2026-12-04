@@ -27,6 +27,9 @@ import (
 // Answers are persisted per question with tempSave=true (that is exactly what
 // the phone UI does when moving to the next question); the last POST with
 // tempSave=false finalizes the assignment and returns the score.
+// errCourseWorkUnsubmitted means the attempt exists but was never handed in.
+var errCourseWorkUnsubmitted = errors.New("作业尚未提交")
+
 const (
 	courseWorkPageTTL  = 2 * time.Minute
 	courseWorkTokenTTL = 5 * time.Minute
@@ -207,11 +210,20 @@ func (c *Client) fetchCourseWork(courseID, clazzID, cpi int64, wrID int64) (*Cou
 	}
 	// A submitted assignment has no paper to answer any more: the intro page
 	// switches to the report entry (status=4). Read the graded report instead.
+	// An opened-but-unsubmitted attempt also carries the review entry (the look()
+	// handler), so fall through to the answering flow when the report still
+	// shows "未交" for its questions.
 	if reviewURL := html.UnescapeString(courseReviewURLRe.FindString(string(intro))); reviewURL != "" {
 		if !strings.HasPrefix(reviewURL, "/mooc-ans/") {
 			reviewURL = "/mooc-ans" + reviewURL
 		}
-		return c.fetchCourseWorkReview(courseID, clazzID, cpi, wrID, title, mooc1+reviewURL, introURL)
+		page, rerr := c.fetchCourseWorkReview(courseID, clazzID, cpi, wrID, title, mooc1+reviewURL, introURL)
+		if rerr == nil {
+			return page, nil
+		}
+		if !errors.Is(rerr, errCourseWorkUnsubmitted) {
+			return nil, rerr
+		}
 	}
 	enc := ""
 	if m := courseWorkEncRe.FindStringSubmatch(string(intro)); len(m) > 1 {
@@ -453,6 +465,12 @@ func (c *Client) courseWorkTitle(courseID, clazzID, cpi, wrID int64) string {
 	return ""
 }
 
+// courseWorkReportUnsubmitted reports whether the 作业报告 page still lists
+// questions as "未交", i.e. the attempt was opened but never handed in.
+func courseWorkReportUnsubmitted(report string) bool {
+	return strings.Contains(report, "未交")
+}
+
 // fetchCourseWorkReview loads a submitted assignment: the report page carries
 // the attempt number and the total score, the detail page renders every
 // question with the correct answer, the student's answer and the awarded score.
@@ -460,6 +478,12 @@ func (c *Client) fetchCourseWorkReview(courseID, clazzID, cpi, wrID int64, title
 	report, reportURL, err := c.courseWorkFreshGet(reviewURL, referer)
 	if err != nil {
 		return nil, err
+	}
+	// The report marks each question "未交" while the attempt is still open and
+	// carries no total score. Treat that as not submitted: sending an empty
+	// attempt to the caller as read-only "已完成" hides real pending work.
+	if courseWorkReportUnsubmitted(string(report)) {
+		return nil, errCourseWorkUnsubmitted
 	}
 	times := "0"
 	if m := courseReviewTimes.FindStringSubmatch(string(report)); len(m) > 1 && m[1] != "" {

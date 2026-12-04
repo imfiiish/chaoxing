@@ -383,3 +383,15 @@ func TestCourseWorkReviewURL(t *testing.T) {
 		t.Fatalf("bad absolute review url: %q", m)
 	}
 }
+
+func TestCourseWorkReportUnsubmitted(t *testing.T) {
+	open := `<dl data="216131411"><span aria-label="未交"></span><dt class="nmuber_dt">未交</dt></dl>`
+	if !courseWorkReportUnsubmitted(open) {
+		t.Fatalf("an open attempt must be reported as unsubmitted")
+	}
+	graded := `<div id="questionBlock1"><span class="rightAnswerContent">B</span>` +
+		`<span class="stuAnswerContent">B</span><span class="font40">10</span></div>`
+	if courseWorkReportUnsubmitted(graded) {
+		t.Fatalf("a graded report must not be reported as unsubmitted")
+	}
+}
