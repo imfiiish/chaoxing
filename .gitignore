@@ -26,3 +26,6 @@ Thumbs.db
 .vscode/
 *.log
 *.swp
+
+# 考试端侧签名私钥（仅本机使用，不要提交）
+exam_key.pem

@@ -231,6 +231,17 @@ func (b *answerBank) FillCourseWork(courseID int64, courseName string, page *cx.
 	return n
 }
 
+// FillExam applies preset answers to one exam question page.
+func (b *answerBank) FillExam(courseID int64, courseName string, page *cx.ExamPage) int {
+	if page == nil {
+		return 0
+	}
+	entry := b.entryFor(courseID, courseName, page.Title, "", page.ExamID)
+	n := fillQuestions(entry, page.Questions)
+	page.PresetCount = n
+	return n
+}
+
 // fillQuestions mutates questions in place and returns how many were matched.
 func fillQuestions(entry *answerEntry, questions []cx.WorkQuestion) int {
 	if entry == nil || len(entry.Questions) == 0 {
@@ -766,6 +777,16 @@ func applyWorkBank(acct *Account, courseID, clazzID int64, page *cx.WorkPage) {
 	n := answerStore.FillWork(courseID, courseNameFor(acct, courseID, clazzID), page)
 	if n > 0 {
 		log.Printf("题库：%s 预填 %d/%d 题", page.Title, n, len(page.Questions))
+	}
+}
+
+func applyExamBank(acct *Account, courseID, clazzID int64, page *cx.ExamPage) {
+	if page == nil || answerStore == nil {
+		return
+	}
+	n := answerStore.FillExam(courseID, courseNameFor(acct, courseID, clazzID), page)
+	if n > 0 {
+		log.Printf("题库：%s 预填 %d 题", page.Title, n)
 	}
 }
 

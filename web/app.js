@@ -1317,20 +1317,32 @@ function paintExams(data) {
   const items = data.items || [];
   $("#drawerBody").innerHTML = items.length
     ? `<div class="data-table"><table>
-      <thead><tr><th>考试名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>成绩</th><th>状态</th></tr></thead>
-      <tbody>${items.map((x) => {
+      <thead><tr><th>考试名称</th><th>开始</th><th>截止</th><th>总分</th><th>题数</th><th>批阅人</th><th>成绩</th><th>状态</th><th></th></tr></thead>
+      <tbody>${items.map((x, i) => {
         const end = x.endTime || fmtDateTime(x.endTimeLong);
+        const done = /已|完成/.test(x.statusStr || "");
+        const examId = x.wrId || x.id;
+        const action = (!done && examId)
+          ? `<button class="tiny primary" type="button" data-exam="${i}">开始考试</button>`
+          : `<span class="muted">—</span>`;
         return `<tr>
         <td>${esc(x.title || "")}</td>
         <td class="muted">${esc(x.startTime || "—")}</td>
-        <td>${esc(end || "—")}</td>
+        <td class="muted">${esc(end || "—")}</td>
         <td class="num">${esc(num(x.totalScore, "-"))}</td>
         <td class="num">${esc(num(x.questionNum, "-"))}</td>
         <td class="muted">${esc(x.markPerson || "—")}</td>
         <td class="num">${esc(num(x.score, "-"))}</td>
-        <td><span class="pill">${esc(x.statusStr || "—")}</span></td>
+        <td><span class="pill ${done ? "good" : ""}">${esc(x.statusStr || "—")}</span></td>
+        <td>${action}</td>
       </tr>`; }).join("")}</tbody></table></div>`
     : emptyBox("暂无考试");
+  $("#drawerBody").querySelectorAll("[data-exam]").forEach((el) => {
+    el.onclick = () => {
+      const x = items[Number(el.dataset.exam)];
+      if (x) openExam(x);
+    };
+  });
 }
 
 function paintChapterExams(data) {
@@ -1676,6 +1688,43 @@ async function openCourseWork(wrId, w) {
   }
 }
 
+// openExam starts an app-only exam through the mobile H5 flow. The exam is
+// one question per page: next saves the current answer with tempSave=true,
+// and the last question is finalized with a signed submit.
+async function openExam(x) {
+  const c = state.course;
+  if (!c) return;
+  const examId = x.wrId || x.id;
+  if (!examId) {
+    alert("缺少考试 ID，无法打开。");
+    return;
+  }
+  const ok = confirm(`开始考试会立即进入计时（${x.title || "考试"}）。\n\n确认现在进入考试？`);
+  if (!ok) return;
+  state.work = { kind: "exam", examId, task: x };
+  const dlg = $("#workDialog");
+  $("#workSubmit").textContent = "下一题";
+  $("#workTitle").textContent = x.title || "考试";
+  $("#workMeta").textContent = "正在进入考试（自动识别验证码）…";
+  $("#workBody").innerHTML = `<div class="muted">正在进入考试，可能需要几秒钟完成验证码识别…</div>`;
+  $("#workMsg").textContent = "";
+  $("#workMsg").className = "msg";
+  $("#workSubmit").disabled = true;
+  $("#workHint").textContent = "";
+  if (!dlg.open) dlg.showModal();
+  try {
+    const page = await api(acctPath(state.accountId,
+      `/courses/${c.courseId}/${c.clazzId}/exams/${examId}/start?cpi=${c.cpi}`), { method: "POST" });
+    if (!state.work || state.work.kind !== "exam" || state.work.examId !== examId) return;
+    state.work.page = page;
+    renderWork(page);
+    $("#workSubmit").textContent = (page.number >= page.total) ? "提交考试" : "下一题";
+  } catch (e) {
+    $("#workMeta").textContent = "";
+    $("#workBody").innerHTML = `<div class="msg bad">进入考试失败：${esc(e.message)}</div>`;
+  }
+}
+
 function renderWork(page) {
   $("#workTitle").textContent = page.title || (state.work?.kind === "course" ? "作业" : "章节测验");
   const questions = page.questions || [];
@@ -1687,7 +1736,13 @@ function renderWork(page) {
   if (page.fullScore) meta.push(`满分 ${page.fullScore}`);
   if (page.score) meta.push(`得分 ${page.score}`);
   if (page.fontDecoded) meta.push("已解码反爬字体");
-  if (presetCount) meta.push(`题库预填 ${presetCount}/${questions.length}`);
+  if (state.work?.kind === "exam") {
+    meta.length = 0;
+    meta.push(`第 ${page.number || 1}/${page.total || page.questionCount || 1} 题`);
+    const remainMin = Math.ceil((Number(page.remaining) || 0) / 60);
+    if (remainMin > 0) meta.push(`剩余约 ${remainMin} 分钟`);
+    if (presetCount) meta.push(`题库预填 ${presetCount}`);
+  } else if (presetCount) meta.push(`题库预填 ${presetCount}/${questions.length}`);
   $("#workMeta").textContent = meta.join(" · ");
 
   if (page.needsFont && page.fontUrl) {
@@ -1743,6 +1798,8 @@ function renderWork(page) {
   }
   if (readOnly) {
     hint.push("当前为只读（已完成或不可作答），仅显示题目和历史答案。");
+  } else if (state.work?.kind === "exam") {
+    hint.push("每答完一题点“下一题”会自动保存；最后一题点“提交考试”才会最终交卷。考试计时中，离开页面不会暂停。");
   } else if (state.work?.kind === "course") {
     hint.push("读取题目会在服务端创建（或复用）答题记录；提交时才写入答案并立即判分。");
   } else {
@@ -1796,6 +1853,17 @@ function optionSelected(q, o) {
   return preset === o.value;
 }
 
+function collectExamValues() {
+  const box = document.querySelector("#workBody .work-q");
+  if (!box) return [];
+  const type = Number(box.dataset.type) || 0;
+  if (type === 0 || type === 1 || type === 3) {
+    return [...box.querySelectorAll("input:checked")].map((el) => el.value);
+  }
+  const v = (box.querySelector("input.work-text")?.value || "").trim();
+  return v ? [v] : [];
+}
+
 function collectWorkAnswers() {
   const answers = {};
   document.querySelectorAll("#workBody .work-q").forEach((box) => {
@@ -1817,6 +1885,54 @@ async function submitWork() {
   if (w.page?.readOnly) {
     $("#workMsg").textContent = "该测验当前为只读，不能提交。";
     $("#workMsg").className = "msg bad";
+    return;
+  }
+  if (w.kind === "exam") {
+    const page = w.page || {};
+    const q = (page.questions || [])[0];
+    const qid = q?.id || "";
+    const values = collectExamValues();
+    if (!values.length) {
+      $("#workMsg").textContent = "请先作答当前题目。";
+      $("#workMsg").className = "msg bad";
+      return;
+    }
+    const last = Number(page.number) >= Number(page.total);
+    const btn = $("#workSubmit");
+    btn.disabled = true;
+    $("#workMsg").textContent = last ? "正在交卷…" : "正在保存并进入下一题…";
+    $("#workMsg").className = "msg";
+    try {
+      const base = acctPath(state.accountId, `/courses/${c.courseId}/${c.clazzId}/exams/${w.examId}`);
+      const res = await api(`${base}/${last ? "submit" : "next"}?cpi=${c.cpi}`, {
+        method: "POST",
+        body: JSON.stringify({ qid, values }),
+      });
+      if (last) {
+        const ok = !!res.ok;
+        $("#workMsg").textContent = ok
+          ? `交卷成功。${res.msg || ""}${res.consumeMinutes ? `（用时 ${res.consumeMinutes} 分钟）` : ""}`
+          : (res.msg || "交卷失败");
+        $("#workMsg").className = "msg " + (ok ? "good" : "bad");
+        btn.textContent = "已交卷";
+        const key = state.drawer.key;
+        if (key && state.drawerCache[key]) delete state.drawerCache[key].exams;
+        if (state.drawer.tab === "exams") await reloadDrawerTab("exams", true);
+      } else {
+        state.work.page = res;
+        renderWork(res);
+        btn.disabled = false;
+        btn.textContent = (Number(res.number) >= Number(res.total)) ? "提交考试" : "下一题";
+        $("#workMsg").textContent = "已保存，进入下一题。";
+        $("#workMsg").className = "msg good";
+        $("#workBody").scrollTop = 0;
+      }
+    } catch (e) {
+      $("#workMsg").textContent = `操作失败：${e.message}`;
+      $("#workMsg").className = "msg bad";
+    } finally {
+      btn.disabled = false;
+    }
     return;
   }
   const answers = collectWorkAnswers();

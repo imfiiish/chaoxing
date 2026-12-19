@@ -448,7 +448,8 @@ func (c *Client) Exams(courseID, clazzID, cpi int64) (map[string]any, error) {
 		items := make([]map[string]any, 0, len(all))
 		for _, e := range all {
 			items = append(items, map[string]any{
-				"id":          pick(e, "examId", "id"),
+				"id":          pick(e, "examId", "wrId", "id"),
+				"wrId":        pick(e, "wrId", "examRelationId"),
 				"title":       pick(e, "title", "name"),
 				"statusStr":   pick(e, "statusStr"),
 				"status":      pick(e, "status"),

@@ -155,6 +155,11 @@ type Client struct {
 	tasksMu    sync.Mutex
 	tasksCache map[string]taskCacheEntry
 
+	examMu            sync.Mutex
+	examSessions      map[string]*ExamSession
+	identityMu        sync.Mutex
+	examIdentityCache *examIdentityCacheEntry
+
 	// Cookie login (see cookie.go). cookies is the pasted header, kept in a
 	// separate lock because resetSession can be called while mu is held.
 	cookiesMu    sync.Mutex
@@ -186,6 +191,12 @@ const (
 	taskCacheTTL   = 20 * time.Second
 	taskCacheStale = 15 * time.Minute
 )
+
+type examIdentityCacheEntry struct {
+	cid string
+	sc  string
+	at  time.Time
+}
 
 type Me struct {
 	UID       string `json:"uid"`
@@ -261,6 +272,12 @@ func (c *Client) resetSession() {
 	// A fresh cookie jar means a fresh anti-bot state: old challenges cannot
 	// be answered any more.
 	c.ClearCaptchas()
+	c.examMu.Lock()
+	c.examSessions = nil
+	c.examMu.Unlock()
+	c.identityMu.Lock()
+	c.examIdentityCache = nil
+	c.identityMu.Unlock()
 	if c.cache != nil {
 		c.cache.invalidate("")
 	}

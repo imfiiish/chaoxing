@@ -44,6 +44,7 @@ func main() {
 	// Bulk quiz jobs reuse the same preset answer bank as the work drawer.
 	cx.WorkAnswerFiller = answerStore.FillWork
 
+	cx.ExamOCR = captchaOCR
 	hub = NewHub()
 	hub.RestoreJobs()
 	hub.LoginAll()
@@ -74,6 +75,9 @@ func main() {
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}", handleCourseWorkPage)
 	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}/submit", handleCourseWorkSubmit)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/exams", handleCourseExams)
+	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/start", handleExamStart)
+	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/next", handleExamNext)
+	mux.HandleFunc("POST /api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/submit", handleExamSubmit)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/chapter-exams", handleCourseChapterExams)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/signs", handleCourseSigns)
 	mux.HandleFunc("GET /api/accounts/{id}/courses/{courseId}/{clazzId}/activities", handleCourseActivities)
@@ -574,6 +578,95 @@ func handleCourseExams(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, data)
+}
+
+func examRequestIDs(w http.ResponseWriter, r *http.Request) (*Account, int64, int64, int64, int64, bool) {
+	acct, courseID, clazzID, cpi, ok := courseParams(w, r, true)
+	if !ok {
+		return nil, 0, 0, 0, 0, false
+	}
+	examID, _ := strconv.ParseInt(r.PathValue("examId"), 10, 64)
+	if examID == 0 {
+		writeErr(w, 400, "缺少考试参数")
+		return nil, 0, 0, 0, 0, false
+	}
+	return acct, courseID, clazzID, cpi, examID, true
+}
+
+type examAnswerBody struct {
+	QID     string            `json:"qid"`
+	Values  []string          `json:"values"`
+	Answers map[string]string `json:"answers"`
+}
+
+func (b examAnswerBody) answerValues(qid string) []string {
+	if len(b.Values) > 0 {
+		return b.Values
+	}
+	if b.Answers != nil {
+		if v := strings.TrimSpace(b.Answers[qid]); v != "" {
+			if v == "true" || v == "false" {
+				return []string{v}
+			}
+			out := make([]string, 0, len(v))
+			for _, r := range v {
+				out = append(out, string(r))
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+func handleExamStart(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, examID, ok := examRequestIDs(w, r)
+	if !ok {
+		return
+	}
+	page, err := acct.client.StartExam(courseID, clazzID, cpi, examID)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	applyExamBank(acct, courseID, clazzID, page)
+	writeJSON(w, http.StatusOK, page)
+}
+
+func handleExamNext(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, examID, ok := examRequestIDs(w, r)
+	if !ok {
+		return
+	}
+	var req examAnswerBody
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	page, err := acct.client.NextExamQuestion(courseID, clazzID, cpi, examID, req.QID, req.answerValues(req.QID))
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	applyExamBank(acct, courseID, clazzID, page)
+	writeJSON(w, http.StatusOK, page)
+}
+
+func handleExamSubmit(w http.ResponseWriter, r *http.Request) {
+	acct, courseID, clazzID, cpi, examID, ok := examRequestIDs(w, r)
+	if !ok {
+		return
+	}
+	var req examAnswerBody
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	res, err := acct.client.SubmitExam(courseID, clazzID, cpi, examID, req.QID, req.answerValues(req.QID))
+	if err != nil {
+		writeCXError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func handleCourseChapterExams(w http.ResponseWriter, r *http.Request) {

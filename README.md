@@ -35,6 +35,9 @@ open a course and start its task points.
   course requires.
 - **Quizzes and assignments**: chapter quizzes and course-level assignments can
   be read, answered and submitted; graded work is shown read-only.
+- **App-only exams**: starts the mobile H5 exam flow (app UA, slide captcha,
+  client signature), then walks questions one page at a time with temp-save
+  and signed final submit.
 - **Anti-scrape font**: quiz text is drawn with a subset font; the server
   rasterises the glyphs and decodes them to plain text.
 - **Preset answers**: `answers.json` pre-fills quiz questions matched by title.
@@ -48,6 +51,7 @@ open a course and start its task points.
 | `accounts.json` | accounts incl. credentials (`0600`, gitignored) |
 | `jobs.json` | unfinished tasks (`0600`, gitignored) |
 | `answers.json` | preset answer bank, plain JSON (`0600`) |
+| `exam_key.pem` | local exam client-signing key (`0600`, gitignored) |
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -60,6 +64,7 @@ open a course and start its task points.
 | `CX_OCR_PYTHON` | `.venv/bin/python` | Python interpreter |
 | `CX_OCR_SCRIPT` | `tools/captcha_ocr.py` | OCR script |
 | `CX_OCR_TIMEOUT` | `45` | OCR timeout in seconds |
+| `CX_EXAM_KEY` | `exam_key.pem` | RSA private key used to sign exam requests |
 
 `.env` is loaded on startup; existing environment variables win.
 
@@ -131,6 +136,9 @@ maps them to the current page's submission values.
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/activities?cpi=` | class activities |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}?cpi=&chapterId=&workId=` | quiz questions |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/works/{jobId}/submit?cpi=&chapterId=&workId=` | `{"answers":{"qid":"A"}}` |
+| POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/start?cpi=` | start app-only exam and return current question |
+| POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/next?cpi=` | `{"qid":"...","values":["B"]}` save current and load next |
+| POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/exams/{examId}/submit?cpi=` | `{"qid":"...","values":["B"]}` finalize exam |
 | GET | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}?cpi=` | course-level assignment questions |
 | POST | `/api/accounts/{id}/courses/{courseId}/{clazzId}/course-works/{wrId}/submit?cpi=` | `{"answers":{"qid":"A"}}` |
 | GET | `/api/answers` | preset answer bank |
