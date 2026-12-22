@@ -165,11 +165,6 @@ Task start body: `courseId`, `clazzId`, `cpi`, optional `courseName`,
   (default 1).
 - Server-side progress and watch time are updated with a delay.
 
-## Docs
-
-Endpoint parameters and fields: [`docs/chaoxing-api.md`](docs/chaoxing-api.md)
-(no cookies or tokens).
-
 ## Disclaimer
 
 For learning Go and HTTP API analysis. Use it only on your own accounts; any
