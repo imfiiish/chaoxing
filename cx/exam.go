@@ -714,8 +714,11 @@ func examParseQuestion(page string) (q WorkQuestion, index int, indexOK bool) {
 			indexOK = true
 		}
 	}
-	// Stem: div.tit block.
-	tit := examGrab(page, `(?s)<div class="tit">(.*?)</div>`)
+	// Stem: div.tit block. The optional phone-questionExplanation div holds
+	// section notes such as "题型说明：1题1分" and must be removed first so the
+	// non-greedy div match reaches the actual question text.
+	examPage := regexp.MustCompile(`(?s)<div[^>]*class="[^"]*phone-questionExplanation[^"]*"[^>]*>.*?</div>`).ReplaceAllString(page, "")
+	tit := examGrab(examPage, `(?s)<div class="tit">(.*?)</div>`)
 	if tit != "" {
 		tit = regexp.MustCompile(`(?s)<h3>.*?</h3>`).ReplaceAllString(tit, "")
 		tit = regexp.MustCompile(`(?s)<span style="color: #999[^"]*"[^>]*>.*?</span>`).ReplaceAllString(tit, "")
