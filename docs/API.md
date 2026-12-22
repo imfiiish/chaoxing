@@ -1548,7 +1548,7 @@ X-Requested-With: com.chaoxing.mobile
 - 题型：`name="type<qid>"`；题型名：`name="typeName<qid>"`
 - 当前题序号（从 0 开始）：`name="start"` 的 `value`
 - 题干：`<div class="tit">...</div>`（先移除 `phone-questionExplanation` 区块、`<h3>`、灰色提示 `span` 与题型说明/题号前缀）
-- 选项：匹配 `class` 含 `singleChoice` / `multiChoice` / `judge` / `trueOrFalse` / `answerList` 且带 `name="..."` 的 div；内部 `<span class="No">` 为标签，`<div class="answerInfo">` 为选项文本
+- 选项：匹配 `class` 含 `singleChoice` / `mulChoice` / `multiChoice` / `judge` / `trueOrFalse` / `answerList` 且带 `name="..."` 的 div；内部 `<span class="No">` 为标签，`<div class="answerInfo">` 为选项文本
 - 总题数：`当前第 N 题…共 M 题` 或 `N / M`
 - 剩余时间：`var maxtime = <秒>` 或 `id="remainTime"` 的 `value`
 - 表单：`id="submitTest"` 所在 `<form>` 内的所有 `input`
@@ -1625,7 +1625,55 @@ X-Requested-With: com.chaoxing.mobile
 
 返回下一题页面，解析方式同 10.7。
 
-### 10.9 交卷
+### 10.9 整卷预览
+
+一次性获取整份试卷的全部题目，包括题干、题型、分值和选项，无需逐题调用 `next`。
+
+```http
+GET https://mooc1.chaoxing.com/exam-ans/exam/phone/preview
+Referer: https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew?courseId={courseId}&classId={clazzId}&tId={examId}&id={relationID}&isphone=true
+X-Requested-With: com.chaoxing.mobile
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `courseId`、`classId`、`cpi` | 课程/班级/学习人 |
+| `source` | 当前页隐藏字段 `source`，通常为 `0` |
+| `imei` | 当前页隐藏字段 `imei`，可为空 |
+| `start` | 当前页隐藏字段 `start`（当前题序号） |
+| `examRelationId` | 考试 ID（`tId` / `testPaperId`） |
+| `examRelationAnswerId` | `relationID` |
+| `monitorStatus`、`monitorOp` | 当前页隐藏字段，可为空或 `0` / `-1` |
+| `remainTimeParam` | 当前页隐藏字段 `encRemainTime` |
+| `relationAnswerLastUpdateTime` | 当前页隐藏字段 `encLastUpdateTime` |
+| `enc` | 当前页隐藏字段 `enc` |
+
+返回 HTML，每道题位于 `<div class="allAnswerList questionWrap ..." data="{qid}">` 中，可按 10.7 的规则解析题型、题干与选项；每题均带 `name="start"` 给出从 0 开始的题号。
+
+预览页会暴露 `saveUrl=/exam-ans/exam/test/preview-save`，可能是整卷预览模式下的保存接口；该接口尚未验证，暂不建议直接依赖。
+
+### 10.10 任意题跳转 / 返回修改
+
+当预览页或答题页的隐藏字段 `allowAnswerBack=1` 时，可在保存当前题后跳转到任意题号（`start` 为从 0 开始的题号）。
+
+先按 10.8 Step 1 调用 `reVersionSubmitTestNew?tempSave=true`，取得新的 `relationAnswerLastUpdateTime|remainTimeParam|enc`，然后请求：
+
+```http
+GET https://mooc1.chaoxing.com/exam-ans/exam/test/reVersionTestStartNew
+Referer: https://mooc1.chaoxing.com/exam-ans/exam/phone/task-list?courseId={courseId}&classId={clazzId}&cpi={cpi}
+X-Requested-With: com.chaoxing.mobile
+```
+
+参数与 10.8 Step 2 相同，另加：
+
+| 参数 | 说明 |
+| --- | --- |
+| `preViewToEdit` | `true`，从预览/答题卡返回编辑模式 |
+| `start` | 目标题号（从 0 开始） |
+
+该接口与普通下一题使用同一个地址，区别是本请求把 `start` 设为任意目标题号并带 `preViewToEdit=true`。
+
+### 10.11 交卷
 
 重复 10.8 Step 1，但 `tempSave=false`，签名的 `param` 使用当前页的 `enterPageTime` 与当前题答案。响应：
 
@@ -1640,7 +1688,33 @@ X-Requested-With: com.chaoxing.mobile
 
 `consumeMinutes` 为考试用时（分钟）；`finalSubmitTime` 为交卷时间戳（毫秒）。`status == "success"` 即交卷成功。
 
-### 10.10 考试过程中的风控验证码
+**最短交卷时间限制：** 开考后 40 分钟内交卷会失败，提示：
+
+```text
+限时提交：考试40分钟内不允许提交考试
+```
+
+最早可交卷时间可用答题页隐藏字段计算：`receiveTime`（开考毫秒时间戳）或 `testReceiveTime` 加 40 分钟。`testLimitTime` 为本次考试总时长（分钟，实测 84）。不要对限时错误立即重复提交，应等到可提交时间后再交卷。
+
+### 10.12 答题页常用隐藏字段
+
+以下字段出现在考试答题页或整卷预览页，可作为签名、预览、交卷与状态判断的依据：
+
+| 字段 | 说明 |
+| --- | --- |
+| `receiveTime` | 实际开考毫秒时间戳，用于计算 40 分钟最短交卷时间 |
+| `testReceiveTime` | 服务端格式的开考时间（如 `2026年12月22日14:23`） |
+| `testLimitTime` | 考试总时长（分钟） |
+| `remainTime` / `encRemainTime` | 剩余时间（秒） |
+| `encLastUpdateTime` | 最近一次保存/更新毫秒时间戳 |
+| `enc` | 当前答题页签名令牌，用于预览、跳题等请求 |
+| `allowAnswerBack` | `1` 表示允许返回修改答案 |
+| `randomOptions` | 选项是否随机 |
+| `source`、`imei` | 预览/跳题等请求需要原样回传 |
+| `monitorStatus`、`monitorOp` | 监考状态参数，预览/跳题时按页面值回传 |
+| `qbanksystem`、`qbankbackurl` | 题库系统标记与回跳地址，通常为 `0` 和空 |
+
+### 10.13 考试过程中的风控验证码
 
 所有考试请求（`exam-ans/*`）都可能返回 4 位字母数字图片验证码页面（含 `processVerify.ac` / `请输入图片中的验证码` / 反爬标记）。处理流程：
 
