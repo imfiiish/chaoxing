@@ -1638,23 +1638,23 @@ X-Requested-With: com.chaoxing.mobile
 | 参数 | 说明 |
 | --- | --- |
 | `courseId`、`classId`、`cpi` | 课程/班级/学习人 |
-| `source` | 当前页隐藏字段 `source`，通常为 `0` |
-| `imei` | 当前页隐藏字段 `imei`，可为空 |
+| `source` | 当前页隐藏字段 `source` |
+| `imei` | 当前页隐藏字段 `imei` |
 | `start` | 当前页隐藏字段 `start`（当前题序号） |
 | `examRelationId` | 考试 ID（`tId` / `testPaperId`） |
 | `examRelationAnswerId` | `relationID` |
-| `monitorStatus`、`monitorOp` | 当前页隐藏字段，可为空或 `0` / `-1` |
+| `monitorStatus`、`monitorOp` | 当前页隐藏字段 |
 | `remainTimeParam` | 当前页隐藏字段 `encRemainTime` |
 | `relationAnswerLastUpdateTime` | 当前页隐藏字段 `encLastUpdateTime` |
 | `enc` | 当前页隐藏字段 `enc` |
 
 返回 HTML，每道题位于 `<div class="allAnswerList questionWrap ..." data="{qid}">` 中，可按 10.7 的规则解析题型、题干与选项；每题均带 `name="start"` 给出从 0 开始的题号。
 
-预览页会暴露 `saveUrl=/exam-ans/exam/test/preview-save`，可能是整卷预览模式下的保存接口；该接口尚未验证，暂不建议直接依赖。
+预览页含 `saveUrl=/exam-ans/exam/test/preview-save`（未验证）。
 
 ### 10.10 任意题跳转 / 返回修改
 
-当预览页或答题页的隐藏字段 `allowAnswerBack=1` 时，可在保存当前题后跳转到任意题号（`start` 为从 0 开始的题号）。
+若隐藏字段 `allowAnswerBack=1`，可在保存当前题后通过以下请求跳转到指定题号（`start` 为从 0 开始的题号）。
 
 先按 10.8 Step 1 调用 `reVersionSubmitTestNew?tempSave=true`，取得新的 `relationAnswerLastUpdateTime|remainTimeParam|enc`，然后请求：
 
@@ -1668,7 +1668,7 @@ X-Requested-With: com.chaoxing.mobile
 
 | 参数 | 说明 |
 | --- | --- |
-| `preViewToEdit` | `true`，从预览/答题卡返回编辑模式 |
+| `preViewToEdit` | `true` |
 | `start` | 目标题号（从 0 开始） |
 
 该接口与普通下一题使用同一个地址，区别是本请求把 `start` 设为任意目标题号并带 `preViewToEdit=true`。
@@ -1688,13 +1688,9 @@ X-Requested-With: com.chaoxing.mobile
 
 `consumeMinutes` 为考试用时（分钟）；`finalSubmitTime` 为交卷时间戳（毫秒）。`status == "success"` 即交卷成功。
 
-**最短交卷时间限制：** 开考后 40 分钟内交卷会失败，提示：
+**最短交卷时间限制：** 部分考试存在开考后最短交卷时间限制，未达到时限时交卷会失败，`msg` 会提示限时提交及所需等待时间（具体分钟数由考试设置决定）。不要对限时错误立即重复提交，应按提示等待后再交卷。
 
-```text
-限时提交：考试40分钟内不允许提交考试
-```
-
-最早可交卷时间可用答题页隐藏字段计算：`receiveTime`（开考毫秒时间戳）或 `testReceiveTime` 加 40 分钟。`testLimitTime` 为本次考试总时长（分钟，实测 84）。不要对限时错误立即重复提交，应等到可提交时间后再交卷。
+答题页的 `receiveTime`（开考毫秒时间戳）与 `testReceiveTime`（服务端格式的开考时间）可用于计算开考时间；`testLimitTime` 为本次考试总时长（分钟）。
 
 ### 10.12 答题页常用隐藏字段
 
@@ -1702,8 +1698,8 @@ X-Requested-With: com.chaoxing.mobile
 
 | 字段 | 说明 |
 | --- | --- |
-| `receiveTime` | 实际开考毫秒时间戳，用于计算 40 分钟最短交卷时间 |
-| `testReceiveTime` | 服务端格式的开考时间（如 `2026年12月22日14:23`） |
+| `receiveTime` | 开考毫秒时间戳 |
+| `testReceiveTime` | 服务端格式的开考时间 |
 | `testLimitTime` | 考试总时长（分钟） |
 | `remainTime` / `encRemainTime` | 剩余时间（秒） |
 | `encLastUpdateTime` | 最近一次保存/更新毫秒时间戳 |
@@ -1712,7 +1708,7 @@ X-Requested-With: com.chaoxing.mobile
 | `randomOptions` | 选项是否随机 |
 | `source`、`imei` | 预览/跳题等请求需要原样回传 |
 | `monitorStatus`、`monitorOp` | 监考状态参数，预览/跳题时按页面值回传 |
-| `qbanksystem`、`qbankbackurl` | 题库系统标记与回跳地址，通常为 `0` 和空 |
+| `qbanksystem`、`qbankbackurl` | 题库系统相关隐藏字段 |
 
 ### 10.13 考试过程中的风控验证码
 
