@@ -228,32 +228,43 @@ func (c *Client) FetchWork(courseID, clazzID, cpi, chapterID int64, jobID string
 // fetchWorkDirect opens the work page with the numeric work id taken from the
 // progress API.
 func (c *Client) fetchWorkDirect(courseID, clazzID, cpi, chapterID int64, jobID, oldWorkID string, workID int64, att *Attachment) (body []byte, referer string, err error) {
-	params := url.Values{
-		"courseId":     {i64(courseID)},
-		"workId":       {i64(workID)},
-		"api":          {"1"},
-		"knowledgeid":  {i64(chapterID)},
-		"classId":      {i64(clazzID)},
-		"oldWorkId":    {oldWorkID},
-		"jobid":        {jobID},
-		"type":         {""},
-		"isphone":      {"false"},
-		"submit":       {"false"},
-		"enc":          {att.Enc},
-		"cpi":          {i64(cpi)},
-		"mooc2":        {"1"},
-		"skipHeader":   {"true"},
-		"originJobId":  {jobID},
-		"fromType":     {""},
-		"wMicroNodeId": {"0"},
-	}
 	doURL := mooc1 + "/mooc-ans/work/doHomeWorkNew"
 	ref := "https://mooc1.chaoxing.com/ananas/modules/work/index.html"
-	_, body, err = c.get(doURL, params, ref)
-	if err != nil {
-		return nil, "", err
+	// Non-job chapter quizzes reject a non-empty jobid with HTTP 403, while
+	// job-backed quizzes may require it. Try the attachment job id first and
+	// fall back to an empty jobid when the page is not reachable.
+	var lastResp *http.Response
+	for _, jid := range []string{jobID, ""} {
+		params := url.Values{
+			"courseId":     {i64(courseID)},
+			"workId":       {i64(workID)},
+			"api":          {"1"},
+			"knowledgeid":  {i64(chapterID)},
+			"classId":      {i64(clazzID)},
+			"oldWorkId":    {oldWorkID},
+			"jobid":        {jid},
+			"type":         {""},
+			"isphone":      {"false"},
+			"submit":       {"false"},
+			"enc":          {att.Enc},
+			"cpi":          {i64(cpi)},
+			"mooc2":        {"1"},
+			"skipHeader":   {"true"},
+			"originJobId":  {jobID},
+			"fromType":     {""},
+			"wMicroNodeId": {"0"},
+		}
+		resp, b, gerr := c.get(doURL, params, ref)
+		if gerr != nil {
+			return nil, "", gerr
+		}
+		if workPageReached(resp, b) {
+			return b, doURL + "?" + params.Encode(), nil
+		}
+		lastResp = resp
+		body = b
 	}
-	return body, doURL + "?" + params.Encode(), nil
+	return body, "", fmt.Errorf("打开测验失败（HTTP %d）：该测验可能已截止、没有权限或需要验证", statusOf(lastResp))
 }
 
 // fetchWorkViaAPI opens a work through the ananas module entry point
@@ -286,24 +297,39 @@ func (c *Client) fetchWorkViaAPI(courseID, clazzID, cpi, chapterID int64, jobID,
 	}
 	apiURL := mooc1 + "/mooc-ans/api/work"
 	ref := c.StudyPageURL(courseID, clazzID, cpi, chapterID)
-	resp, body, err := c.get(apiURL, params, ref)
-	if err != nil {
-		return nil, "", err
-	}
-	// Most accounts do not need the page's utEnc token, but a rejected request
-	// is cheap to retry with it.
-	if !workPageReached(resp, body) {
-		if ut := c.studyUtEnc(ref); ut != "" {
-			params.Set("utenc", ut)
-			if resp, body, err = c.get(apiURL, params, ref); err != nil {
-				return nil, "", err
+	// The real ananas module sends jobid from the iframe's data block, which
+	// is empty for non-job knowledge-point quizzes. Passing the attachment
+	// jobid makes those quizzes answer 403, so try both values.
+	var resp *http.Response
+	var ut string
+	for _, jid := range []string{jobID, ""} {
+		params.Set("jobid", jid)
+		resp, body, err = c.get(apiURL, params, ref)
+		if err != nil {
+			return nil, "", err
+		}
+		// Most accounts do not need the page's utEnc token, but a rejected
+		// request is cheap to retry with it.
+		if !workPageReached(resp, body) {
+			if ut == "" {
+				ut = c.studyUtEnc(ref)
+			}
+			if ut != "" {
+				params.Set("utenc", ut)
+				if resp, body, err = c.get(apiURL, params, ref); err != nil {
+					return nil, "", err
+				}
 			}
 		}
+		if workPageReached(resp, body) {
+			return body, resp.Request.URL.String(), nil
+		}
 	}
-	if !workPageReached(resp, body) {
-		return nil, "", fmt.Errorf("打开测验失败（HTTP %d）：该测验可能已截止、没有权限或需要验证", resp.StatusCode)
+	code := 0
+	if resp != nil {
+		code = resp.StatusCode
 	}
-	return body, resp.Request.URL.String(), nil
+	return nil, "", fmt.Errorf("打开测验失败（HTTP %d）：该测验可能已截止、没有权限或需要验证", code)
 }
 
 // workPageReached reports whether an api/work response is the real work page
@@ -437,6 +463,51 @@ func parseWorkQuestions(s string, fields map[string]string) []WorkQuestion {
 		q.Options = workFormOptions(block)
 		out = append(out, q)
 	}
+	// Fill-in-the-blank (and a few other subjective types) use
+	// answerEditor<qid><n> textareas instead of an answer<qid> hidden input,
+	// so they do not match workAnswerNameRe. Keep them in the question list so
+	// answerwqbid includes their ids and they are not dropped on submit.
+	for qid := range fields {
+		if !strings.HasPrefix(qid, "answertype") {
+			continue
+		}
+		id := strings.TrimPrefix(qid, "answertype")
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		block := workQuestionBlock(s, id)
+		q := WorkQuestion{
+			ID:         id,
+			Type:       atoiDefault(fields["answertype"+id], -1),
+			Obfuscated: true,
+		}
+		q.TypeName, q.Title = workQuestionTitle(block)
+		if q.TypeName == "" {
+			q.TypeName = workTypeName(q.Type)
+		}
+		if n := workNumberRe.FindStringSubmatch(block); len(n) > 1 {
+			q.Number, _ = strconv.Atoi(n[1])
+		}
+		q.Options = workFormOptions(block)
+		out = append(out, q)
+	}
+	// Keep question order aligned with the page so answerwqbid matches the
+	// order the web form produces.
+	order := map[string]int{}
+	for i, m := range workQuestionIDRe.FindAllStringSubmatch(s, -1) {
+		if _, ok := order[m[1]]; !ok {
+			order[m[1]] = i
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		oi, iok := order[out[i].ID]
+		oj, jok := order[out[j].ID]
+		if iok && jok {
+			return oi < oj
+		}
+		return false
+	})
 	return out
 }
 
@@ -820,6 +891,21 @@ func buildWorkSubmitForm(page *WorkPage, answers map[string]string) url.Values {
 		answer := ""
 		if v, ok := answers[q.ID]; ok {
 			answer = normalizeWorkAnswer(q, v)
+		}
+		if q.Type == 2 {
+			n := atoiDefault(page.Fields["tiankongsize"+q.ID], 1)
+			if n < 1 {
+				n = 1
+			}
+			parts := strings.Split(answer, "||")
+			for j := 1; j <= n; j++ {
+				val := answer
+				if len(parts) == n {
+					val = parts[j-1]
+				}
+				form.Set(fmt.Sprintf("answerEditor%s%d", q.ID, j), val)
+			}
+			continue
 		}
 		form.Set("answer"+q.ID, answer)
 	}
