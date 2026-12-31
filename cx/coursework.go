@@ -34,9 +34,10 @@ const (
 	courseWorkPageTTL  = 2 * time.Minute
 	courseWorkTokenTTL = 5 * time.Minute
 
-	// A single assignment is a handful of pages; refuse absurd counts instead
-	// of hammering the server because a page was parsed wrong.
-	maxCourseWorkQuestions = 50
+	// A single assignment is usually a handful of pages, but question banks can
+	// legitimately run into the hundreds; refuse absurd counts instead of
+	// hammering the server because a page was parsed wrong.
+	maxCourseWorkQuestions = 500
 )
 
 // CourseWorkPage is a course-level assignment ready to be rendered and
@@ -213,23 +214,27 @@ func (c *Client) fetchCourseWork(courseID, clazzID, cpi int64, wrID int64) (*Cou
 	// An opened-but-unsubmitted attempt also carries the review entry (the look()
 	// handler), so fall through to the answering flow when the report still
 	// shows "未交" for its questions.
-	if reviewURL := html.UnescapeString(courseReviewURLRe.FindString(string(intro))); reviewURL != "" {
-		if !strings.HasPrefix(reviewURL, "/mooc-ans/") {
-			reviewURL = "/mooc-ans" + reviewURL
-		}
-		page, rerr := c.fetchCourseWorkReview(courseID, clazzID, cpi, wrID, title, mooc1+reviewURL, introURL)
-		if rerr == nil {
-			return page, nil
-		}
-		if !errors.Is(rerr, errCourseWorkUnsubmitted) {
-			return nil, rerr
-		}
-	}
 	enc := ""
 	if m := courseWorkEncRe.FindStringSubmatch(string(intro)); len(m) > 1 {
 		enc = m[1]
 	}
+	// The intro of an opened-but-unsubmitted attempt still carries the look()
+	// report link next to the "继续答题" entry (doHomeWork enc). Only read the
+	// report when there is no way to continue answering; otherwise the report
+	// page just answers "无权限操作".
 	if enc == "" {
+		if reviewURL := html.UnescapeString(courseReviewURLRe.FindString(string(intro))); reviewURL != "" {
+			if !strings.HasPrefix(reviewURL, "/mooc-ans/") {
+				reviewURL = "/mooc-ans" + reviewURL
+			}
+			page, rerr := c.fetchCourseWorkReview(courseID, clazzID, cpi, wrID, title, mooc1+reviewURL, introURL)
+			if rerr == nil {
+				return page, nil
+			}
+			if !errors.Is(rerr, errCourseWorkUnsubmitted) {
+				return nil, rerr
+			}
+		}
 		return nil, errors.New("未找到作业入口参数（该作业可能已提交或已被关闭）")
 	}
 	count := 0
@@ -294,6 +299,11 @@ func (c *Client) fetchCourseWork(courseID, clazzID, cpi int64, wrID int64) (*Cou
 		page.forms = append(page.forms, form)
 		page.Questions = append(page.Questions, q)
 		page.referer = pageURL
+		if count == 0 || index+1 < count {
+			// Question banks can run into hundreds of pages; pace them so the
+			// burst does not trip the anti-scrape challenge before submission.
+			time.Sleep(350 * time.Millisecond)
+		}
 	}
 	if len(page.Questions) == 0 {
 		return nil, errors.New("未解析到题目")
@@ -358,7 +368,10 @@ func (c *Client) SubmitCourseWork(courseID, clazzID, cpi int64, wrID int64, answ
 // submitCourseWork is SubmitCourseWork with a test hook: finalize=false saves
 // every answer with tempSave=true but never submits the assignment.
 func (c *Client) submitCourseWork(courseID, clazzID, cpi int64, wrID int64, answers map[string]string, finalize bool) (*WorkSubmitResult, error) {
-	c.invalidateCourseWork(courseID, clazzID)
+	// Reuse a page that was just fetched by the UI (2-minute cache) instead of
+	// walking every question page again right before posting the answers. Large
+	// question banks would otherwise double the request burst and trip the
+	// anti-scrape challenge before the first answer is saved.
 	page, err := c.FetchCourseWork(courseID, clazzID, cpi, wrID)
 	if err != nil {
 		return nil, err
@@ -416,6 +429,9 @@ func (c *Client) submitCourseWork(courseID, clazzID, cpi int64, wrID int64, answ
 				}
 				return result, errors.New(msg)
 			}
+			// Large banks require hundreds of sequential POSTs; a short pause
+			// keeps the request rate below the risk-control threshold.
+			time.Sleep(400 * time.Millisecond)
 			continue
 		}
 		stuStatus := int(int64Of(payload.StuStatus))
